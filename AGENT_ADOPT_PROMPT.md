@@ -2,7 +2,7 @@
 
 Copy and paste the prompt inside the code block below into your coding agent (along with the local path to this `llama-cpp-sm61-optimizations` repository if not already open in the workspace).
 
-The prompt is designed to stay safe on live systems: it discovers your current deployment read-only, builds and tests inside an isolated git worktree, measures A/B uplift and perplexity parity against your live baseline, and **stops to ask for your explicit approval** before touching any live binary or service configuration.
+The prompt is designed to stay safe on live systems: it discovers your current deployment read-only, builds and tests inside an isolated git worktree, enforces **read-only and fail-closed benchmarking by default** (refusing to run or evict loaded models without explicit approval), measures A/B uplift separately from request latency, and **stops to ask for your explicit approval** before touching any live binary or service configuration.
 
 ```text
 Adopt the NVIDIA Pascal (sm_61) llama.cpp ggml-cuda optimization patches from this repository against my current local llama.cpp deployment using an isolated git worktree, verify correctness and A/B uplift on an appropriate local model, and confirm with me before cutting over any live binary or service config.
@@ -33,24 +33,25 @@ Follow these 5 phases strictly in order:
 ## Phase 3: Isolated Build, Register/Spill Audit & Unit Tests
 1. Build in a clean Release build directory inside the worktree using my live CMake flags plus `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FORCE_MMQ=ON`. If `GGML_CUDA_FA_QUANTS` is set in my live flags, ensure at least `q8_0-q8_0` and `q4_0-q4_0` (plus my existing types) are included so `flash_attn_ext_dp4a_sm61` compiles cleanly.
 2. Run `scripts/dump_telemetry.sh <path/to/libggml-cuda.so_or_llama-bench>` (override `CUOBJDUMP` if needed) and verify `STACK:0` / `0 bytes spill` (`0 stack frame, 0 bytes spill stmt`) on active `flash_attn_ext_dp4a_sm61`, `mul_mat_q_few_dp4a`, active `mul_mat_q`, and non-MoE `mul_mat_vec_q` `sm_61` kernels. Report any unexpected spills immediately.
-3. Verify GPU idle state (`< 64 MiB` used or confirm with me before unloading/evicting active models, and die temperature `< 85 C`), then run `test-backend-ops test` targeting `CUDA<sm61_idx>` on `-o FLASH_ATTN_EXT,SWIGLU,GEGLU,MUL_MAT` (and if co-compiled with `GGML_VULKAN` or `CPU`, verify those backends pass `test-backend-ops` cleanly too).
+3. Verify GPU idle state read-only (`< 64 MiB` used and `< 85 C` via `nvidia-smi`). **Hard rule:** If models are currently loaded or serving, STOP and ask for my explicit permission before unloading, evicting, or restarting any workload. Then run `test-backend-ops test` targeting `CUDA<sm61_idx>` on `-o FLASH_ATTN_EXT,SWIGLU,GEGLU,MUL_MAT` (and if co-compiled with `GGML_VULKAN` or `CPU`, verify those backends pass `test-backend-ops` cleanly too).
 
 ## Phase 4: Model Selection & Measured A/B Uplift + Parity Testing
 1. Identify the best local GGUF model(s) configured for my `sm_61` GPU (checking my router/service model paths or model directory):
    - Prefer a dense or hybrid quantized model (`Q4_K`, `Q3_K`, `IQ3_XXS`, `Q5_K`, `IQ4_XS`) configured with quantized KV cache (`q8_0` or `q4_0`) that fits cleanly in VRAM alongside at least `8K` context (`16K` ideal), plus speculative `draft-mtp` if the model supports MTP.
    - If multiple equally good candidates exist and none is clearly the primary Pascal model, ask me briefly which model(s) to benchmark.
-2. Before each benchmark pass, ensure the target GPU is idle and thermally settled (`< 85 C`). Using matched flags, run Baseline vs Patched comparisons:
-   - Use `scripts/bench_ab.sh` + `scripts/parse_results.py` (passing `CUDA_DEV=<idx>`, `MODEL_DIR=...`, `LLAMA_SWAP_URL=...` if applicable, and explicit model path(s)/slug(s)) or matched `llama-bench` invocations covering:
-     - Standard `pp512`, `pp2048`, `tg128` (`q8_0/q8_0`)
-     - Decode `tg64` across long contexts `d=2048,8192,16384` (`q8_0/q8_0` and `q4_0/q4_0` where supported)
-     - Small verification/microbatches `p=1,2,3,4,8` (`-ub 8 -b 8 -n 0 -d 2048,8192,16384`)
-     - End-to-end `llama-server` check with `draft-mtp` (if MTP model) or standard generation check
-   - Run 6-chunk `llama-perplexity` parity check (`fa=on`, `q8_0/q8_0` KV) confirming `|Delta PPL| < 0.005` (`0.0000` typical).
+2. Ensure benchmarking stays read-only and fail-closed before each pass:
+   - Verify the target GPU is idle (`< 64 MiB` used, `< 85 C`). With `scripts/bench_ab.sh`, passing `LLAMA_SWAP_URL=http://127.0.0.1:<port>` performs a **read-only fail-closed** `GET /running` check and aborts if the router is unreachable or has active models loaded. **Never** set `ALLOW_SWAP_UNLOAD=1`, call `POST /api/models/unload` / `/unload`, or stop active services unless I explicitly confirm eviction.
+   - Using matched flags, run Baseline vs Patched comparisons (`scripts/bench_ab.sh` + `scripts/parse_results.py`, passing `CUDA_DEV=<idx>`, `MODEL_DIR=...`, optional `LLAMA_SWAP_URL=...`, and explicit model path(s)/slug(s); or matched `llama-bench` invocations) covering:
+     - Isolated prefill/decode (`pp512`, `pp2048`, `tg128`, `q8_0/q8_0`)
+     - Filled-context decode `tg64` across `d=2048,8192,16384` (`q8_0/q8_0` and `q4_0/q4_0` where supported)
+     - Isolated verification microbatches `p=1,2,3,4,8` (`-ub 8 -b 8 -n 0 -d 2048,8192,16384`)
+     - End-to-end `llama-server` check with `draft-mtp` (if MTP model) or standard generation check recording **both** post-prefill generation `tg tok/s` and full-request `wall_s` latency (`r >= 1`, noting whether prompt caching is disabled)
+   - Run a short teacher-forced `llama-perplexity` parity check (`>= 6` chunks, `fa=on`, `q8_0/q8_0` KV) and note any greedy `llama-server` text divergence (`DIFF!`) separately.
    - If my build is mixed (`CUDA + Vulkan` or `CPU`), run a quick sanity `llama-bench` on `Vulkan`/`CPU` confirming zero regression.
 3. Present a clear summary report containing:
    - Hardware, base vs patched commit, CMake flags, and spill audit result
-   - `test-backend-ops` and `llama-perplexity` parity results
-   - Complete A/B uplift table across `tg`, `pp`, long-context KV, small batches `B=1..8`, and speculative decode if applicable
+   - `test-backend-ops`, teacher-forced `llama-perplexity`, and whether greedy `llama-server` outputs matched (`exact` vs `DIFF!`)
+   - Complete A/B uplift table explicitly separating isolated `llama-bench` kernel/verification throughput from `llama-server` post-prefill `tg tok/s`, full-request `wall_s` speedup, and any sampled/`n-max` regressions
    - Any anomalies or thermals observed
 
 ## Phase 5: Explicit Approval & Reversible Live Cutover

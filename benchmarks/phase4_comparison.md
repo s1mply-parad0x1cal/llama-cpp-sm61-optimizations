@@ -5,7 +5,9 @@
 - **Patched Stack:** `6d7db93` (`0001..0003` under `patches/`)
 - **Build Configuration:** `Release`, `-DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FORCE_MMQ=ON`
 - **Test Models:** `Qwen3.5-9B-MTP` (`UD-Q4_K_XL`, `UD-Q3_K_XL`, `UD-IQ3_XXS`) with `draft-mtp` speculative decoding
-- **Parity Note:** `DIFF!` in greedy `draft-mtp` server text reflects minor FP32 accumulation reordering on borderline draft/target logits; 6-chunk `llama-perplexity` parity measured `|Delta| = 0.000000` (`4.7172` on `UD-Q4_K_XL`, `4.8221` on `UD-IQ3_XXS`).
+- **Isolated `llama-bench` rows (`r=5`):** Measure microbatch verification (`pp=1..8`) and pure prefill/decode kernel throughput without HTTP or speculative draft overhead.
+- **`draft-mtp` `llama-server` rows (`r=1` request per case, `cache_prompt: false`):** Report both post-prefill generation rate (`tg tok/s`) and end-to-end HTTP request wall-clock latency (`wall_s`, lower is faster; `Wall Speedup = base_wall / new_wall`). `wall_s` includes uncached prompt prefill (`64` prompt tokens on `short_*`; `5,255` prompt tokens taking roughly `10-12 s` on `ctx4k_greedy`).
+- **Divergence & Sampling Note:** All greedy `draft-mtp` runs (`DIFF!`) diverged in generated text because FP32 reduction reordering shifts borderline token choices, changing downstream draft acceptance (`+-5..7` percentage points) and causing several single-shot `short_temp07` and `n-max=3` cases to run slower (`0.933x..0.993x` `tg`, `0.935x..0.994x` wall), even though the short 6-chunk (`3,072`-token) teacher-forced `llama-perplexity` check showed `0.0000` measured change (`4.7172` on `UD-Q4_K_XL`, `4.8221` on `UD-IQ3_XXS`).
 
 ### Model: ud_q4_k_xl
 | Case | Baseline tok/s | New tok/s | Speedup |
@@ -41,18 +43,18 @@
 | `q4_0/q4_0 d=8192 tg=64 b=8/ub=8` | 22.83 | 26.78 | **1.173x** |
 
 #### draft-mtp (n-max=2)
-| Case | Base tg tok/s (acc) | New tg tok/s (acc) | Speedup | Parity |
-|---|---:|---:|---:|---|
-| `short_greedy` | 35.65 (60.2%) | 36.04 (62.4%) | **1.011x** | DIFF! |
-| `short_temp07` | 35.48 (59.7%) | 33.62 (54.7%) | **0.948x** | diff(sampling) |
-| `ctx4k_greedy` | 31.68 (54.1%) | 31.97 (53.6%) | **1.009x** | DIFF! |
+| Case | Base tg tok/s (acc) | New tg tok/s (acc) | tg Speedup | Base wall (s) | New wall (s) | Wall Speedup | Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `short_greedy` | 35.65 (60.2%) | 36.04 (62.4%) | **1.011x** | 7.32 | 7.25 | **1.011x** | DIFF! |
+| `short_temp07` | 35.48 (59.7%) | 33.62 (54.7%) | **0.948x** | 7.35 | 7.75 | **0.948x** | diff(sampling) |
+| `ctx4k_greedy` | 31.68 (54.1%) | 31.97 (53.6%) | **1.009x** | 17.74 | 17.62 | **1.007x** | DIFF! |
 
 #### draft-mtp (n-max=3)
-| Case | Base tg tok/s (acc) | New tg tok/s (acc) | Speedup | Parity |
-|---|---:|---:|---:|---|
-| `short_greedy` | 33.21 (51.8%) | 34.19 (53.8%) | **1.029x** | DIFF! |
-| `short_temp07` | 30.64 (45.3%) | 32.39 (49.0%) | **1.057x** | diff(sampling) |
-| `ctx4k_greedy` | 31.11 (50.9%) | 31.79 (50.2%) | **1.022x** | DIFF! |
+| Case | Base tg tok/s (acc) | New tg tok/s (acc) | tg Speedup | Base wall (s) | New wall (s) | Wall Speedup | Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `short_greedy` | 33.21 (51.8%) | 34.19 (53.8%) | **1.029x** | 7.85 | 7.63 | **1.029x** | DIFF! |
+| `short_temp07` | 30.64 (45.3%) | 32.39 (49.0%) | **1.057x** | 8.48 | 8.03 | **1.056x** | diff(sampling) |
+| `ctx4k_greedy` | 31.11 (50.9%) | 31.79 (50.2%) | **1.022x** | 17.84 | 17.64 | **1.011x** | DIFF! |
 
 ### Model: ud_q3_k_xl
 | Case | Baseline tok/s | New tok/s | Speedup |
@@ -88,18 +90,18 @@
 | `q4_0/q4_0 d=8192 tg=64 b=8/ub=8` | 24.63 | 28.31 | **1.150x** |
 
 #### draft-mtp (n-max=2)
-| Case | Base tg tok/s (acc) | New tg tok/s (acc) | Speedup | Parity |
-|---|---:|---:|---:|---|
-| `short_greedy` | 36.08 (59.9%) | 36.65 (62.4%) | **1.016x** | DIFF! |
-| `short_temp07` | 35.45 (58.3%) | 33.08 (51.4%) | **0.933x** | diff(sampling) |
-| `ctx4k_greedy` | 33.82 (60.5%) | 36.19 (65.5%) | **1.070x** | DIFF! |
+| Case | Base tg tok/s (acc) | New tg tok/s (acc) | tg Speedup | Base wall (s) | New wall (s) | Wall Speedup | Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `short_greedy` | 36.08 (59.9%) | 36.65 (62.4%) | **1.016x** | 7.24 | 7.13 | **1.016x** | DIFF! |
+| `short_temp07` | 35.45 (58.3%) | 33.08 (51.4%) | **0.933x** | 7.36 | 7.87 | **0.935x** | diff(sampling) |
+| `ctx4k_greedy` | 33.82 (60.5%) | 36.19 (65.5%) | **1.070x** | 17.84 | 17.35 | **1.028x** | DIFF! |
 
 #### draft-mtp (n-max=3)
-| Case | Base tg tok/s (acc) | New tg tok/s (acc) | Speedup | Parity |
-|---|---:|---:|---:|---|
-| `short_greedy` | 33.30 (55.2%) | 31.41 (48.9%) | **0.943x** | DIFF! |
-| `short_temp07` | 33.53 (55.6%) | 32.65 (51.8%) | **0.974x** | diff(sampling) |
-| `ctx4k_greedy` | 29.74 (49.6%) | 29.32 (45.5%) | **0.986x** | DIFF! |
+| Case | Base tg tok/s (acc) | New tg tok/s (acc) | tg Speedup | Base wall (s) | New wall (s) | Wall Speedup | Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `short_greedy` | 33.30 (55.2%) | 31.41 (48.9%) | **0.943x** | 7.83 | 8.29 | **0.945x** | DIFF! |
+| `short_temp07` | 33.53 (55.6%) | 32.65 (51.8%) | **0.974x** | 7.77 | 7.97 | **0.975x** | diff(sampling) |
+| `ctx4k_greedy` | 29.74 (49.6%) | 29.32 (45.5%) | **0.986x** | 18.62 | 18.57 | **1.002x** | DIFF! |
 
 ### Model: ud_iq3_xxs
 | Case | Baseline tok/s | New tok/s | Speedup |
@@ -135,15 +137,15 @@
 | `q4_0/q4_0 d=8192 tg=64 b=8/ub=8` | 23.29 | 27.77 | **1.193x** |
 
 #### draft-mtp (n-max=2)
-| Case | Base tg tok/s (acc) | New tg tok/s (acc) | Speedup | Parity |
-|---|---:|---:|---:|---|
-| `short_greedy` | 33.32 (53.0%) | 33.92 (55.4%) | **1.018x** | DIFF! |
-| `short_temp07` | 31.63 (47.5%) | 31.13 (46.9%) | **0.984x** | diff(sampling) |
-| `ctx4k_greedy` | 32.78 (57.3%) | 33.39 (58.3%) | **1.019x** | DIFF! |
+| Case | Base tg tok/s (acc) | New tg tok/s (acc) | tg Speedup | Base wall (s) | New wall (s) | Wall Speedup | Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `short_greedy` | 33.32 (53.0%) | 33.92 (55.4%) | **1.018x** | 7.82 | 7.68 | **1.018x** | DIFF! |
+| `short_temp07` | 31.63 (47.5%) | 31.13 (46.9%) | **0.984x** | 8.21 | 8.34 | **0.985x** | diff(sampling) |
+| `ctx4k_greedy` | 32.78 (57.3%) | 33.39 (58.3%) | **1.019x** | 16.20 | 16.00 | **1.013x** | DIFF! |
 
 #### draft-mtp (n-max=3)
-| Case | Base tg tok/s (acc) | New tg tok/s (acc) | Speedup | Parity |
-|---|---:|---:|---:|---|
-| `short_greedy` | 28.86 (45.1%) | 28.67 (43.2%) | **0.993x** | DIFF! |
-| `short_temp07` | 26.52 (38.4%) | 26.30 (37.2%) | **0.992x** | diff(sampling) |
-| `ctx4k_greedy` | 25.94 (41.0%) | 29.79 (48.3%) | **1.149x** | DIFF! |
+| Case | Base tg tok/s (acc) | New tg tok/s (acc) | tg Speedup | Base wall (s) | New wall (s) | Wall Speedup | Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `short_greedy` | 28.86 (45.1%) | 28.67 (43.2%) | **0.993x** | 9.00 | 9.06 | **0.994x** | DIFF! |
+| `short_temp07` | 26.52 (38.4%) | 26.30 (37.2%) | **0.992x** | 9.76 | 9.84 | **0.992x** | diff(sampling) |
+| `ctx4k_greedy` | 25.94 (41.0%) | 29.79 (48.3%) | **1.149x** | 17.75 | 16.66 | **1.065x** | DIFF! |

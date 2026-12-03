@@ -23,27 +23,68 @@ MODEL_DIR="${MODEL_DIR:-$HOME/ai_models}"
 MAX_IDLE_MIB="${MAX_IDLE_MIB:-64}"
 MAX_TEMP_C="${MAX_TEMP_C:-85}"
 LLAMA_SWAP_URL="${LLAMA_SWAP_URL:-}"
+ALLOW_SWAP_UNLOAD="${ALLOW_SWAP_UNLOAD:-0}"
 RUN_MTP="${RUN_MTP:-auto}"
 
 export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
 
 ensure_gpu_idle() {
+    case "$ALLOW_SWAP_UNLOAD" in
+        0|false|no|1|true|yes) ;;
+        *)
+            echo "ERROR: Invalid ALLOW_SWAP_UNLOAD='$ALLOW_SWAP_UNLOAD' (expected 0|false|no|1|true|yes)" >&2
+            exit 1
+            ;;
+    esac
+
     if [ -n "$LLAMA_SWAP_URL" ]; then
         local base_url="${LLAMA_SWAP_URL%/}"
-        local running
-        running=$(curl -s "${base_url}/running" 2>/dev/null || echo "")
-        if [ -n "$running" ] && [ "$running" != '{"running":[]}' ]; then
-            curl -s -X POST "${base_url}/api/models/unload" >/dev/null 2>&1 \
-                || curl -s -X POST "${base_url}/unload" >/dev/null 2>&1 \
-                || true
-            sleep 2
+        local running running_compact
+        if ! running=$(curl -sf --max-time 5 "${base_url}/running") || [ -z "$running" ]; then
+            echo "ERROR: Failed to query ${base_url}/running (fail-closed router idle check)." >&2
+            exit 1
+        fi
+        running_compact=$(printf '%s' "$running" | tr -d ' \t\r\n')
+        if [ "$running_compact" != '{"running":[]}' ]; then
+            case "$ALLOW_SWAP_UNLOAD" in
+                1|true|yes)
+                    echo "Unloading active router model(s) at ${base_url} (ALLOW_SWAP_UNLOAD=1)..."
+                    if ! curl -sf --max-time 10 -X POST "${base_url}/api/models/unload" >/dev/null 2>&1; then
+                        if ! curl -sf --max-time 10 -X POST "${base_url}/unload" >/dev/null 2>&1; then
+                            echo "ERROR: Router unload request failed at ${base_url}." >&2
+                            exit 1
+                        fi
+                    fi
+                    sleep 2
+                    if ! running=$(curl -sf --max-time 5 "${base_url}/running") || [ -z "$running" ]; then
+                        echo "ERROR: Failed to verify ${base_url}/running after unload." >&2
+                        exit 1
+                    fi
+                    running_compact=$(printf '%s' "$running" | tr -d ' \t\r\n')
+                    if [ "$running_compact" != '{"running":[]}' ]; then
+                        echo "ERROR: Router at ${base_url} still reports active model(s) after unload: ${running}" >&2
+                        exit 1
+                    fi
+                    ;;
+                *)
+                    echo "ERROR: Router at ${base_url} reports active model(s): ${running}. Benchmarking is read-only by default; unload manually or set ALLOW_SWAP_UNLOAD=1 to explicitly allow eviction." >&2
+                    exit 1
+                    ;;
+            esac
         fi
     fi
 
     local stats mem temp
-    stats=$(nvidia-smi --id="$CUDA_DEV" --query-gpu=memory.used,temperature.gpu --format=csv,noheader,nounits | tr -d ' ')
+    if ! stats=$(nvidia-smi --id="$CUDA_DEV" --query-gpu=memory.used,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | tr -d ' ') || [ -z "$stats" ]; then
+        echo "ERROR: Failed to query GPU ${CUDA_DEV} via nvidia-smi (fail-closed idle check)." >&2
+        exit 1
+    fi
     mem="${stats%,*}"
     temp="${stats#*,}"
+    if ! [[ "$mem" =~ ^[0-9]+$ ]] || ! [[ "$temp" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: Unexpected nvidia-smi output for GPU ${CUDA_DEV}: '$stats'" >&2
+        exit 1
+    fi
     if [ "$mem" -ge "$MAX_IDLE_MIB" ]; then
         echo "ERROR: GPU ${CUDA_DEV} (${DEVICE_NAME}) has ${mem} MiB used (>= ${MAX_IDLE_MIB} MiB limit) before benchmark!" >&2
         exit 1
@@ -212,7 +253,7 @@ for name, r in results:
     acc = (100.0 * da / dn) if dn else 0.0
     print(f"  [{name}] pp={t.get('prompt_n',0)} ({t.get('prompt_per_second',0):.2f} tok/s), "
           f"tg={t.get('predicted_n',0)} ({t.get('predicted_per_second',0):.2f} tok/s), "
-          f"draft={da}/{dn} ({acc:.1f}%)")
+          f"draft={da}/{dn} ({acc:.1f}%), wall={r['wall_s']:.2f}s")
 
 with open(out_path, "w") as f:
     json.dump(out_obj, f, indent=2)

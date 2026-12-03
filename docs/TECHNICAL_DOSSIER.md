@@ -127,17 +127,19 @@ Understanding what *regressed* on `sm_61` was as important as what improved:
 - **Register / Spill Cleanliness:** Zero spills (`STACK:0, LOCAL:0`) across all `72` `flash_attn_ext_dp4a_sm61` (`REG: 93..162`, `SHARED: 2,560..8,704 B`), `18` `mul_mat_q_few_dp4a` (`REG: 72..128`, `SHARED: 0 B`), `132` active `mul_mat_q` (`REG: 64..128`), and `271` non-MoE `mul_mat_vec_q` (`REG: 32..174`).
 - **Backend Unit Tests (`test-backend-ops` on `CUDA0`):** `FLASH_ATTN_EXT` `4466/4466`, `SWIGLU` `36/36`, `GEGLU` `36/36`, `MUL_MAT` `2845/2845` (`100%` pass).
 - **Non-CUDA Benignness (Mixed `CUDA 61 + Vulkan + CPU` Release Build):** `Vulkan0` (`pp512` `1,391.02 -> 1,389.93 tok/s`, `tg64` `67.25 -> 68.10 tok/s`) and `CPU` (`embeddinggemma` `pp512` `1,568.56 -> 1,724.77 tok/s`) confirmed regression-free alongside full `Vulkan0`, `CPU`, and `CUDA0` `test-backend-ops` passes.
-- **Perplexity Parity (6 chunks @ `c=512, b=512`, `fa=on, q8_0/q8_0`):**
+- **Perplexity Parity (short 6-chunk check, `3,072` tokens @ `c=512, b=512`, `fa=on, q8_0/q8_0`):**
   - `UD-Q4_K_XL`: `4.7172 +/- 0.30336` -> `4.7172 +/- 0.30336` (`|Delta| = 0.000000`)
   - `UD-IQ3_XXS`: `4.8221 +/- 0.30942` -> `4.8221 +/- 0.30942` (`|Delta| = 0.000000`)
-- **64K + CPU `mmproj` + `draft-mtp` Production-Shape Integration:**
-  `UD-Q4_K_XL` + `mmproj-Qwen3.5-9B-MTP-F16.gguf` (`--no-mmproj-offload`) + `--ctx-size 65536 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2` loaded cleanly at `7,335 MiB / 8,192 MiB` (`52 C`), peaked at `7,357 MiB / 8,192 MiB` (`57 C`) during `HTTP 200` generation at **`43.91 tok/s`** (`60/68` draft accepted = `88.24%`, mean len `2.76`), and freed cleanly to `7 MiB`.
-- **Headline Throughput Gains (Full Matrix in [`phase4_comparison.md`](../benchmarks/phase4_comparison.md)):**
+- **`64K`-Configured Window + CPU `mmproj` + `draft-mtp` VRAM-Fit Smoke Check:**
+  `UD-Q4_K_XL` + `mmproj-Qwen3.5-9B-MTP-F16.gguf` (`--no-mmproj-offload`) + `--ctx-size 65536 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2` loaded cleanly at `7,335 MiB / 8,192 MiB` (`52 C`), peaked at `7,357 MiB / 8,192 MiB` (`57 C`) during one short uncached request (`40` prompt + `96` generated tokens, `cache_n = 0`) at **`43.91 tok/s`** (`60/68` draft accepted = `88.24%`, mean len `2.76`), and freed cleanly to `7 MiB`. This verified allocation headroom with a `64K` window configured rather than sustained decode with `64K` filled (filled-context `llama-bench` decode was measured up to `d=16384` in Phase 4 and `d=32768` in Iteration 4).
+- **Headline Throughput vs. Request Latency (Full Matrix in [`phase4_comparison.md`](../benchmarks/phase4_comparison.md)):**
   - Single-token decode `tg=128` (`d=0`): `+1.7%` (`UD-Q3_K_XL`), `+4.7%` (`UD-Q4_K_XL`), `+7.1%` (`UD-IQ3_XXS`).
   - Long-context decode `tg=64 @ d=16384` (`q8_0`): `+9.1%..+13.1%`; `tg=64 @ d=8192` (`q4_0`): `+15.0%..+19.3%`.
-  - Speculative verify `pp=2 @ d=16384`: **`+38.9%` to `+40.0%`** (`32.28 -> 44.96` on `UD-Q4_K_XL`, `32.90 -> 46.06` on `UD-Q3_K_XL`, `32.23 -> 44.75` on `UD-IQ3_XXS`).
+  - Isolated speculative verify microbatch `pp=2 @ d=16384`: **`+38.9%` to `+40.0%`** (`32.28 -> 44.96` on `UD-Q4_K_XL`, `32.90 -> 46.06` on `UD-Q3_K_XL`, `32.23 -> 44.75` on `UD-IQ3_XXS`).
   - Batch `pp=8` (`mul_mat_q_few_dp4a`): `+14.7%..+25.4%` on `UD-Q4_K_XL` and `UD-Q3_K_XL` (`d=2048..16384`), `+6.8%..+8.7%` on `UD-IQ3_XXS`.
-  - End-to-end `draft-mtp` `llama-server` (`ctx4k_greedy`): `UD-Q3_K_XL (n=2)` `33.82 -> 36.19 tok/s` (`+7.0%`), `UD-IQ3_XXS (n=3)` `25.94 -> 29.79 tok/s` (`+14.9%`).
+  - Single-request `draft-mtp` `llama-server` (`r=1`, `cache_prompt: false`):
+    - `ctx4k_greedy` (`5,255` prompt + `192` generated tokens): `UD-Q3_K_XL (n=2)` `33.82 -> 36.19 tg tok/s` (**`+7.0%`** `tg`, `17.84s -> 17.35s` = **`+2.8%`** request wall speedup); `UD-IQ3_XXS (n=3)` `25.94 -> 29.79 tg tok/s` (**`+14.9%`** `tg`, `17.75s -> 16.66s` = **`+6.5%`** request wall speedup).
+    - Because FP32 reduction reordering shifts borderline greedy choices (`DIFF!` on all greedy server runs) and draft acceptance (`+-5..7` pp), several single-shot `short_temp07` (`n-max=2`) and `UD-Q3_K_XL (n-max=3)` cases ran slower (`0.933x..0.993x` `tg`, `0.935x..0.994x` wall).
 
 ---
 

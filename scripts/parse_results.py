@@ -98,11 +98,11 @@ def compare_dirs(base_dir: Path, new_dir: Path | None, models):
                 ndata = json.loads(nf.read_text()) if (nf and nf.exists()) else {}
                 print(f"\n#### draft-mtp (n-max={nmax})")
                 if ndata:
-                    print("| Case | Base tg tok/s (acc) | New tg tok/s (acc) | Speedup | Parity |")
-                    print("|---|---:|---:|---:|---|")
+                    print("| Case | Base tg tok/s (acc) | New tg tok/s (acc) | tg Speedup | Base wall (s) | New wall (s) | Wall Speedup | Parity |")
+                    print("|---|---:|---:|---:|---:|---:|---:|---|")
                 else:
-                    print("| Case | Base pp tok/s | Base tg tok/s | Accept % |")
-                    print("|---|---:|---:|---:|")
+                    print("| Case | Base pp tok/s | Base tg tok/s | Accept % | Wall (s) |")
+                    print("|---|---:|---:|---:|---:|")
                 for cname, br in bdata.items():
                     bt = br.get("timings", {})
                     bdn = bt.get("draft_n", 0)
@@ -110,6 +110,7 @@ def compare_dirs(base_dir: Path, new_dir: Path | None, models):
                     bacc = (100.0 * bda / bdn) if bdn else 0.0
                     btg = bt.get("predicted_per_second", 0.0)
                     bpp = bt.get("prompt_per_second", 0.0)
+                    bw = br.get("wall_s", 0.0)
                     if ndata and cname in ndata:
                         nr = ndata[cname]
                         nt = nr.get("timings", {})
@@ -117,11 +118,13 @@ def compare_dirs(base_dir: Path, new_dir: Path | None, models):
                         nda = nt.get("draft_n_accepted", 0)
                         nacc = (100.0 * nda / ndn) if ndn else 0.0
                         ntg = nt.get("predicted_per_second", 0.0)
+                        nw = nr.get("wall_s", 0.0)
                         sp = (ntg / btg) if btg else 0.0
+                        wsp = (bw / nw) if (bw and nw) else 0.0
                         par = "exact" if br.get("text") == nr.get("text") else "diff(sampling)" if "temp07" in cname else "DIFF!"
-                        print(f"| `{cname}` | {btg:.2f} ({bacc:.1f}%) | {ntg:.2f} ({nacc:.1f}%) | **{sp:.3f}x** | {par} |")
+                        print(f"| `{cname}` | {btg:.2f} ({bacc:.1f}%) | {ntg:.2f} ({nacc:.1f}%) | **{sp:.3f}x** | {bw:.2f} | {nw:.2f} | **{wsp:.3f}x** | {par} |")
                     else:
-                        print(f"| `{cname}` | {bpp:.2f} | {btg:.2f} | {bacc:.1f}% |")
+                        print(f"| `{cname}` | {bpp:.2f} | {btg:.2f} | {bacc:.1f}% | {bw:.2f} |")
 
 
 def resolve_dir(arg: str, results_dir: Path) -> Path:

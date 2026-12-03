@@ -1,6 +1,6 @@
 # NVIDIA Pascal (`sm_61`) CUDA Optimizations for `llama.cpp`
 
-Targeted `ggml-cuda` kernel optimizations for NVIDIA Pascal **Compute Capability `6.1` (`sm_61`)** GPUs (tested on GeForce GTX 1070 Founders Edition `8 GiB` GDDR5 @ `256 GB/s`, `llama.cpp` `ee46715` / `b12927`), delivering up to **`+40.0%` speculative verify throughput (`B=2 @ 16K`)**, **`+25.4%` (`B=8`)**, **`+19.3%` long-context `q4_0` decode**, and **`+14.9%` end-to-end `draft-mtp` generation** with **zero stack spills (`STACK:0`)** and **`0.000000` perplexity delta**.
+Targeted `ggml-cuda` kernel optimizations for NVIDIA Pascal **Compute Capability `6.1` (`sm_61`)** GPUs (tested on GeForce GTX 1070 Founders Edition `8 GiB` GDDR5 @ `256 GB/s`, `llama.cpp` `ee46715` / `b12927`), delivering **`+38.9%..+40.0%`** isolated `llama-bench` verification microbatch throughput (`pp=2 @ d=16384`), up to **`+25.4%`** (`pp=8 @ d=16384`), and up to **`+19.3%`** long-context `q4_0` decode (`d=8192`), with **zero stack spills (`STACK:0`)**. In single-request `llama-server` `draft-mtp` tests, post-prefill generation speed reached up to **`+14.9%` `tg tok/s`** (**`+6.5%`** full-request wall-clock speedup on `5,255` prompt + `192` generated tokens), while several sampled (`temp=0.7`) and `n-max=3` cases ran slower (`0.933x..0.993x` `tg`) due to shifted draft acceptance (`+-5..7` pp) and greedy trajectory divergence (`DIFF!`), despite `0.0000` delta on a short 6-chunk (`3,072`-token) teacher-forced `llama-perplexity` check.
 
 All changes are confined strictly to `ggml/src/ggml-cuda/` (`10` files, `+1,417 / -19` lines) and gated to Pascal `dp4a` (`__CUDA_ARCH__ == 610` / `GGML_CUDA_CC_DP4A`), leaving non-Pascal CUDA, Vulkan, and CPU backends untouched.
 
@@ -21,18 +21,35 @@ All changes are confined strictly to `ggml/src/ggml-cuda/` (`10` files, `+1,417 
 Baseline: upstream `llama.cpp` `ee46715` (`Release`, `-DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FORCE_MMQ=ON`).
 Patched: `ee46715` + [`patches/0001..0003`](./patches/) (`6d7db93`). Full dataset in [`benchmarks/phase4_comparison.md`](./benchmarks/phase4_comparison.md).
 
+### 1. Isolated Kernel & Verification Step Throughput (`llama-bench`, `r=5`)
+
 | Workload | KV Cache | `UD-Q4_K_XL` | `UD-Q3_K_XL` | `UD-IQ3_XXS` |
 |---|---|---:|---:|---:|
 | `tg=128` (`d=0`) | `q8_0/q8_0` | `26.63 -> 27.88` (**`+4.7%`**) | `28.93 -> 29.41` (**`+1.7%`**) | `27.23 -> 29.16` (**`+7.1%`**) |
 | `tg=64` (`d=16384`) | `q8_0/q8_0` | `22.93 -> 25.64` (**`+11.8%`**) | `24.78 -> 27.02` (**`+9.1%`**) | `23.38 -> 26.44` (**`+13.1%`**) |
 | `tg=64` (`d=8192`) | `q4_0/q4_0` | `22.83 -> 26.78` (**`+17.3%`**) | `24.63 -> 28.31` (**`+15.0%`**) | `23.29 -> 27.77` (**`+19.3%`**) |
-| `pp=2` (`d=16384`, MTP verify) | `q8_0/q8_0` | `32.28 -> 44.96` (**`+39.3%`**) | `32.90 -> 46.06` (**`+40.0%`**) | `32.23 -> 44.75` (**`+38.9%`**) |
+| `pp=2` (`d=16384`, isolated `ub=8`) | `q8_0/q8_0` | `32.28 -> 44.96` (**`+39.3%`**) | `32.90 -> 46.06` (**`+40.0%`**) | `32.23 -> 44.75` (**`+38.9%`**) |
 | `pp=8` (`d=16384`, batch `8`) | `q8_0/q8_0` | `79.37 -> 95.71` (**`+20.6%`**) | `79.90 -> 100.20` (**`+25.4%`**) | `79.12 -> 86.01` (**`+8.7%`**) |
 | `pp=512` (`d=0`, bulk prefill) | `q8_0/q8_0` | `538.57 -> 541.47` (`+0.5%`) | `502.76 -> 508.31` (`+1.1%`) | `608.49 -> 616.48` (`+1.3%`) |
-| `draft-mtp` `ctx4k_greedy` (`llama-server`) | `q8_0/q8_0` | `31.68 -> 31.97` (`+0.9%`, `n=2`) | `33.82 -> 36.19` (**`+7.0%`**, `n=2`) | `25.94 -> 29.79` (**`+14.9%`**, `n=3`) |
 
-- **64K + CPU `mmproj` + `draft-mtp` integration (`UD-Q4_K_XL`):** `--ctx-size 65536 -ctk q8_0 -ctv q8_0 --no-mmproj-offload --spec-type draft-mtp --spec-draft-n-max 2` generated at **`43.91 tok/s`** (`88.24%` draft acceptance) within `7,357 / 8,192 MiB` VRAM.
-- **Perplexity & Correctness:** `test-backend-ops` (`CUDA0`: `FLASH_ATTN_EXT` `4466/4466`, `SWIGLU` `36/36`, `GEGLU` `36/36`, `MUL_MAT` `2845/2845`); 6-chunk `llama-perplexity` (`UD-Q4_K_XL`: `4.7172 -> 4.7172`, `UD-IQ3_XXS`: `4.8221 -> 4.8221`, `|Delta| = 0.000000`).
+### 2. End-to-End `llama-server` (`draft-mtp`) Throughput vs. Request Latency (`r=1`, `cache_prompt: false`)
+
+Selected single-request server timings contrasting post-prefill generation (`tg tok/s`, acceptance %) against total HTTP request wall time (`wall_s`, which includes uncached prompt prefill — all 18 rows in [`benchmarks/phase4_comparison.md`](./benchmarks/phase4_comparison.md)):
+
+| Model (`draft-mtp`) | Case (`pp_n` / `tg_n`) | `tg tok/s` (`acc`) | `tg` Ratio | Request `wall_s` | Wall Speedup | Parity |
+|---|---|---:|---:|---:|---:|---|
+| `UD-IQ3_XXS` (`n-max=3`) | `ctx4k_greedy` (`5255` / `192`) | `25.94 (41.0%) -> 29.79 (48.3%)` | **`1.149x`** | `17.75s -> 16.66s` | **`1.065x`** (`+6.5%`) | `DIFF!` |
+| `UD-Q3_K_XL` (`n-max=2`) | `ctx4k_greedy` (`5255` / `192`) | `33.82 (60.5%) -> 36.19 (65.5%)` | **`1.070x`** | `17.84s -> 17.35s` | **`1.028x`** (`+2.8%`) | `DIFF!` |
+| `UD-Q4_K_XL` (`n-max=2`) | `ctx4k_greedy` (`5255` / `192`) | `31.68 (54.1%) -> 31.97 (53.6%)` | `1.009x` | `17.74s -> 17.62s` | `1.007x` (`+0.7%`) | `DIFF!` |
+| `UD-Q4_K_XL` (`n-max=3`) | `short_temp07` (`64` / `256`) | `30.64 (45.3%) -> 32.39 (49.0%)` | **`1.057x`** | `8.48s -> 8.03s` | **`1.056x`** (`+5.6%`) | `diff(sampling)` |
+| `UD-Q3_K_XL` (`n-max=2`) | `short_temp07` (`64` / `256`) | `35.45 (58.3%) -> 33.08 (51.4%)` | `0.933x` | `7.36s -> 7.87s` | `0.935x` (`-6.5%`) | `diff(sampling)` |
+| `UD-Q3_K_XL` (`n-max=3`) | `short_greedy` (`64` / `256`) | `33.30 (55.2%) -> 31.41 (48.9%)` | `0.943x` | `7.83s -> 8.29s` | `0.945x` (`-5.5%`) | `DIFF!` |
+
+### Important Scope & Interpretation Caveats
+
+- **Verification throughput vs. wall-clock request latency:** The `+38.9%..+40.0%` headline uplift is isolated `llama-bench` verification step speed (`pp=2 @ d=16384`). In single-request `llama-server` runs, `+14.9%` (`25.94 -> 29.79 tok/s` on `UD-IQ3_XXS n-max=3 ctx4k_greedy`) is **post-prefill generation `tg tok/s`**; end-to-end HTTP wall latency improved by **`+6.5%` (`1.065x`, `17.75s -> 16.66s`)** because uncached `5,255`-token prefill dominates roughly `10 s` of total request time (`+2.8%` / `1.028x` wall for `UD-Q3_K_XL n-max=2`).
+- **Greedy output divergence, sampling variance & perplexity scope:** On a short 6-chunk (`c=512`, `3,072` tokens) teacher-forced `llama-perplexity` check, `UD-Q4_K_XL` (`4.7172 -> 4.7172`) and `UD-IQ3_XXS` (`4.8221 -> 4.8221`) showed zero measured delta (`|Delta| = 0.000000`), and `test-backend-ops` passed all checks (`CUDA0`: `FLASH_ATTN_EXT` `4466/4466`, `SWIGLU` `36/36`, `GEGLU` `36/36`, `MUL_MAT` `2845/2845`). However, FP32 reduction reordering nudges borderline logits enough that all greedy `draft-mtp` text trajectories diverged (`DIFF!`), shifting downstream draft acceptance rates (`+-5..7` pp) and making several single-shot `short_temp07` (`n-max=2`: `0.933x..0.984x` `tg`) and `n-max=3` (`0.943x..0.993x` `tg`) runs slower than baseline.
+- **Configured `64K` window smoke test (`43.91 tok/s`):** One `llama-server` smoke check (`UD-Q4_K_XL` + CPU `mmproj-Qwen3.5-9B-MTP-F16.gguf` `--no-mmproj-offload` + `--ctx-size 65536 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2`) verified fit within `7,357 / 8,192 MiB` VRAM and generated **`43.91 tok/s`** (`60/68` draft accepted = `88.24%`) on a **short uncached prompt (`40` prompt + `96` generated tokens, `cache_n = 0`)** with a `64K` window configured — this is **not** sustained decode with `64K` context filled. Filled-context `llama-bench` decode was measured up to `d=16384` in Phase 4 (`25.64..27.02 tok/s`) and `d=32768` in Iteration 4 (`23.93..24.41 tok/s`).
 
 ---
 
@@ -94,7 +111,9 @@ CUDA_VISIBLE_DEVICES=0 /path/to/worktree/build-sm61/bin/test-backend-ops test -b
 ./scripts/parse_results.py baseline sm61
 ```
 
-Optional environment overrides for `scripts/bench_ab.sh`: `CUDA_DEV=0`, `DEVICE_NAME=CUDA0`, `THREADS=8`, `PORT=18199`, `MODEL_DIR=~/ai_models`, `RUN_MTP=auto|0|1`, `LLAMA_SWAP_URL=http://127.0.0.1:<port>`, `OUT_DIR=...`.
+Optional environment overrides for `scripts/bench_ab.sh`: `CUDA_DEV=0`, `DEVICE_NAME=CUDA0`, `THREADS=8`, `PORT=18199`, `MODEL_DIR=~/ai_models`, `RUN_MTP=auto|0|1`, `LLAMA_SWAP_URL=http://127.0.0.1:<port>`, `ALLOW_SWAP_UNLOAD=0|1`, `OUT_DIR=...`.
+
+`scripts/bench_ab.sh` is **read-only and fail-closed by default**: when `LLAMA_SWAP_URL` is set, it runs a read-only `GET /running` check and aborts if the router is unreachable or any model is active (`ALLOW_SWAP_UNLOAD=0`). Only set `ALLOW_SWAP_UNLOAD=1` if you explicitly want the harness to evict loaded router models before benchmarking.
 
 ---
 
