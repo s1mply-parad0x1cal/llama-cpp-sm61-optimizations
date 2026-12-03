@@ -117,6 +117,10 @@ Optional environment overrides for `scripts/bench_ab.sh`: `CUDA_DEV=0`, `DEVICE_
 
 ---
 
+## Field Notes
+
+https://nocthoughts.com/2026/12/03/pascal-sm61-cuda-optimizations-for-llama-cpp.html
+
 ## Credits & Acknowledgments
 
 - **Kenneth Perry** — Author, hardware methodology, validation, and live deployment integration
