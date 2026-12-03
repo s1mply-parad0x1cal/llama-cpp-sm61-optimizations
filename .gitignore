@@ -1,0 +1,12 @@
+build/
+build-*/
+results/
+worktrees/
+llama.cpp/
+*.nsys-rep
+*.sqlite
+*.gguf
+*.log
+__pycache__/
+*.py[cod]
+.DS_Store

@@ -1,0 +1,153 @@
+From 6d7db93206b26e73128635523209391c03da842e Mon Sep 17 00:00:00 2001
+From: Kenneth Perry <kenoperry@gmail.com>
+Date: Thu, 3 Dec 2026 03:00:40 -0500
+Subject: [PATCH 3/3] cuda(sm_61): use lop3 unpackers and by1 register prefetch
+ in MMQ
+
+---
+ ggml/src/ggml-cuda/mmq-load-tiles.cuh | 20 +++++++++++++++
+ ggml/src/ggml-cuda/mmq.cuh            | 37 ++++++++++++++++++++++++++-
+ 2 files changed, 56 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+index 9a5a6a4..643aaef 100644
+--- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
++++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "vecdotq.cuh"
++#include "lop3-sm61.cuh"
+ 
+ #include "mmq.cuh"
+ 
+@@ -631,9 +632,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+ 
+ // The 6-bit scales 4*ksc .. 4*ksc + 3 of a q3_K block, minus 32, as int8.
+ static __device__ __forceinline__ int unpack_scales_q3_K(const uint8_t * scales, const int ksc) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++    const uint32_t sc_low  = static_cast<uint32_t>(get_int_b2(scales, ksc % 2)) >> (4 * (ksc / 2));
++    const uint32_t sc_high = (static_cast<uint32_t>(get_int_b2(scales, 2)) >> (2 * ksc)) << 4;
++    return ggml_cuda_sm61::sm61_q6_k_s8x4(sc_low, sc_high);
++#else
+     const int sc_low  = (get_int_b2(scales, ksc % 2) >> (4 * (ksc / 2))) & 0x0F0F0F0F;
+     const int sc_high = ((get_int_b2(scales, 2) >> (2 * ksc)) << 4) & 0x30303030;
+     return __vsub4(sc_low | sc_high, 0x20202020);
++#endif
+ }
+ 
+ template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q3_K(
+@@ -1374,6 +1381,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+ #pragma unroll
+         for (int l = 0; l < QR3_XXS; ++l) {
+             const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++            const uint32_t signs8 = ggml_cuda_sm61::sm61_iq3xxs_signs8(aux32 >> (7*l));
++
++            const int grid_l = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, signs8);
++            const int grid_h = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.y, signs8 >> 4);
++#else
+             const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
+ 
+             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+@@ -1381,6 +1394,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+ 
+             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
++#endif
+ 
+ #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
+@@ -1447,11 +1461,17 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+                 iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
+                 iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
+ 
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++            const uint32_t sp = signs_packed_8[l];
++            const int grid_l = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, sp);
++            const int grid_h = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.y, sp >> 4);
++#else
+             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
+             const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+ 
+             const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
++#endif
+ 
+ #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+             x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 3bf2def..2685f48 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -972,13 +972,17 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
+     float sum[J*I / (nwarps*warp_size)] = {0.0f};
+ 
+     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
++    constexpr int nthreads_y = nwarps * warp_size;
++    constexpr int y1_regs_n  = (J * MMQ_TILE_Y_K + nthreads_y - 1) / nthreads_y;
++    constexpr bool use_y1_prefetch =
++        type != GGML_TYPE_Q2_K && type != GGML_TYPE_IQ4_XS && !(fallback && type == GGML_TYPE_Q6_K);
+ 
+     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+         {
+             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+ #pragma unroll
+-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
++            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nthreads_y) {
+                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+ 
+                 tile_y[l] = by0[l];
+@@ -987,10 +991,40 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
+ 
+         __syncthreads();
+ 
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++        int y1_reg[use_y1_prefetch ? y1_regs_n : 1];
++        if constexpr (use_y1_prefetch) {
++            const int * by1 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
++#pragma unroll
++            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nthreads_y) {
++                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
++                y1_reg[l0 / nthreads_y] = by1[l];
++            }
++        }
++#endif
++
+         vec_dot(tile_x, tile_y, sum, 0);
+ 
+         __syncthreads();
+ 
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++        if constexpr (use_y1_prefetch) {
++#pragma unroll
++            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nthreads_y) {
++                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
++
++                tile_y[l] = y1_reg[l0 / nthreads_y];
++            }
++        } else {
++            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
++#pragma unroll
++            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
++                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
++
++                tile_y[l] = by0[l];
++            }
++        }
++#else
+         {
+             const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+ #pragma unroll
+@@ -1000,6 +1034,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
+                 tile_y[l] = by0[l];
+             }
+         }
++#endif
+ 
+         __syncthreads();
+ 
+-- 
+2.56.1
+

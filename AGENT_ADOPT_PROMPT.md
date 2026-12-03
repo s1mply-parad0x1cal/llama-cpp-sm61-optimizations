@@ -1,0 +1,59 @@
+# Invariable Agent Adoption Prompt
+
+Copy and paste the prompt inside the code block below into your coding agent (along with the local path to this `llama-cpp-sm61-optimizations` repository if not already open in the workspace).
+
+The prompt is designed to stay safe on live systems: it discovers your current deployment read-only, builds and tests inside an isolated git worktree, measures A/B uplift and perplexity parity against your live baseline, and **stops to ask for your explicit approval** before touching any live binary or service configuration.
+
+```text
+Adopt the NVIDIA Pascal (sm_61) llama.cpp ggml-cuda optimization patches from this repository against my current local llama.cpp deployment using an isolated git worktree, verify correctness and A/B uplift on an appropriate local model, and confirm with me before cutting over any live binary or service config.
+
+Follow these 5 phases strictly in order:
+
+## Phase 1: Read-Only Discovery (Do Not Modify Live Files)
+1. Verify my GPU topology with `nvidia-smi --query-gpu=index,name,compute_cap,memory.total,memory.used,temperature.gpu --format=csv,noheader`.
+   - Confirm at least one Compute Capability `6.1` (`sm_61`) Pascal GPU exists (GTX 1060/1070/1070 Ti/1080/1080 Ti, TITAN X Pascal/Xp, Tesla P4/P40, Quadro P-series). Note: Tesla P100 is `sm_60` (GP100) and does NOT have hardware `__dp4a` — stop and warn me if no `sm_61` GPU is present.
+2. Locate my active `llama.cpp` deployment and build configuration:
+   - Check running processes / routers / systemd units / container mounts / symlinks for `llama-server` or `llama-cli` (for example `llama-swap`, `systemd --user`, `systemctl`, `which llama-server`).
+   - Record the active binary path, its `llama-server --version` / git commit, its CMake build cache (`CMakeCache.txt` if present so we preserve `GGML_VULKAN`, `GGML_CPU_REPACK`, `GGML_NATIVE`, `GGML_CUDA_FA_QUANTS`, etc.), the underlying `llama.cpp` source checkout path, and which GPU device indices/backends are active.
+3. Read `README.md`, `docs/TECHNICAL_DOSSIER.md`, `patches/*.patch`, and `scripts/` in this `sm61-optimizations` repository so you know the exact invariants and harness scripts.
+
+## Phase 2: Clean Isolated Worktree & Patch Stack Application
+1. Create a clean, isolated git worktree from my `llama.cpp` repository branched at my live deployed commit (or `HEAD` if uncommitted/untagged — warn me if the checkout has local modifications):
+   - Do not modify my main checkout or live binaries.
+2. Prepare a clean baseline reference binary matching my live build flags (either reuse my existing untouched deployed binary via a read-only symlink/wrapper or build a matched baseline worktree build if none is cleanly callable for `llama-bench` / `test-backend-ops` / `llama-perplexity`).
+3. Apply `patches/0001-*.patch`, `patches/0002-*.patch`, and `patches/0003-*.patch` in order (`git am -3`) inside the new isolated worktree:
+   - If my `llama.cpp` commit matches `ee46715`, all 3 patches should apply cleanly.
+   - If upstream `ggml/src/ggml-cuda/` has drifted and `git am` reports conflicts, resolve minimally while strictly preserving these tested `sm_61` invariants:
+     - Scope new paths with `cc == GGML_CUDA_CC_DP4A` / `__CUDA_ARCH__ == 610` so non-Pascal CUDA, Vulkan, and CPU paths remain completely untouched.
+     - Keep single-buffered `KV_smem` (`__launch_bounds__(128, 2)`) in `fattn-dp4a-sm61.cuh` (do not split `K_smem + V_smem`; it hurts `B=4` more than it helps `B=1`).
+     - Keep `mmvq.cu`'s native `(j, i)` loop order (do not swap to `(i, j)` — it inflates `ncols=4..8` registers and hurts `pp4`).
+     - Keep `mul_mat_q_few_dp4a` at `__launch_bounds__(128, 4)` and `min_ncols = 7` (`Q3_K..Q6_K`) / `8` (`Q8_0, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS`).
+     - Do NOT add `#pragma unroll` to `k01` in `mmq-vec-dot.cuh` (it causes `STACK` spills at `J=64` prefill).
+
+## Phase 3: Isolated Build, Register/Spill Audit & Unit Tests
+1. Build in a clean Release build directory inside the worktree using my live CMake flags plus `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FORCE_MMQ=ON`. If `GGML_CUDA_FA_QUANTS` is set in my live flags, ensure at least `q8_0-q8_0` and `q4_0-q4_0` (plus my existing types) are included so `flash_attn_ext_dp4a_sm61` compiles cleanly.
+2. Run `scripts/dump_telemetry.sh <path/to/libggml-cuda.so_or_llama-bench>` (override `CUOBJDUMP` if needed) and verify `STACK:0` / `0 bytes spill` (`0 stack frame, 0 bytes spill stmt`) on active `flash_attn_ext_dp4a_sm61`, `mul_mat_q_few_dp4a`, active `mul_mat_q`, and non-MoE `mul_mat_vec_q` `sm_61` kernels. Report any unexpected spills immediately.
+3. Verify GPU idle state (`< 64 MiB` used or confirm with me before unloading/evicting active models, and die temperature `< 85 C`), then run `test-backend-ops test` targeting `CUDA<sm61_idx>` on `-o FLASH_ATTN_EXT,SWIGLU,GEGLU,MUL_MAT` (and if co-compiled with `GGML_VULKAN` or `CPU`, verify those backends pass `test-backend-ops` cleanly too).
+
+## Phase 4: Model Selection & Measured A/B Uplift + Parity Testing
+1. Identify the best local GGUF model(s) configured for my `sm_61` GPU (checking my router/service model paths or model directory):
+   - Prefer a dense or hybrid quantized model (`Q4_K`, `Q3_K`, `IQ3_XXS`, `Q5_K`, `IQ4_XS`) configured with quantized KV cache (`q8_0` or `q4_0`) that fits cleanly in VRAM alongside at least `8K` context (`16K` ideal), plus speculative `draft-mtp` if the model supports MTP.
+   - If multiple equally good candidates exist and none is clearly the primary Pascal model, ask me briefly which model(s) to benchmark.
+2. Before each benchmark pass, ensure the target GPU is idle and thermally settled (`< 85 C`). Using matched flags, run Baseline vs Patched comparisons:
+   - Use `scripts/bench_ab.sh` + `scripts/parse_results.py` (passing `CUDA_DEV=<idx>`, `MODEL_DIR=...`, `LLAMA_SWAP_URL=...` if applicable, and explicit model path(s)/slug(s)) or matched `llama-bench` invocations covering:
+     - Standard `pp512`, `pp2048`, `tg128` (`q8_0/q8_0`)
+     - Decode `tg64` across long contexts `d=2048,8192,16384` (`q8_0/q8_0` and `q4_0/q4_0` where supported)
+     - Small verification/microbatches `p=1,2,3,4,8` (`-ub 8 -b 8 -n 0 -d 2048,8192,16384`)
+     - End-to-end `llama-server` check with `draft-mtp` (if MTP model) or standard generation check
+   - Run 6-chunk `llama-perplexity` parity check (`fa=on`, `q8_0/q8_0` KV) confirming `|Delta PPL| < 0.005` (`0.0000` typical).
+   - If my build is mixed (`CUDA + Vulkan` or `CPU`), run a quick sanity `llama-bench` on `Vulkan`/`CPU` confirming zero regression.
+3. Present a clear summary report containing:
+   - Hardware, base vs patched commit, CMake flags, and spill audit result
+   - `test-backend-ops` and `llama-perplexity` parity results
+   - Complete A/B uplift table across `tg`, `pp`, long-context KV, small batches `B=1..8`, and speculative decode if applicable
+   - Any anomalies or thermals observed
+
+## Phase 5: Explicit Approval & Reversible Live Cutover
+1. **STOP and ask for my explicit confirmation** before overwriting or changing any live binary, symlink, service file, or router configuration.
+2. Once I approve, stage the verified build side-by-side in a new versioned directory (preserving my untouched baseline binary AND backing up my router/service config with a documented 1-line rollback command), cut over cleanly, smoke-test live inference on the deployed service (and non-CUDA routes if mixed), unload/reset cleanly, and report the final live status and rollback instructions.
+```
