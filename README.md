@@ -115,6 +115,19 @@ Optional environment overrides for `scripts/bench_ab.sh`: `CUDA_DEV=0`, `DEVICE_
 
 `scripts/bench_ab.sh` is **read-only and fail-closed by default**: when `LLAMA_SWAP_URL` is set, it runs a read-only `GET /running` check and aborts if the router is unreachable or any model is active (`ALLOW_SWAP_UNLOAD=0`). Only set `ALLOW_SWAP_UNLOAD=1` if you explicitly want the harness to evict loaded router models before benchmarking.
 
+## Relationship to Other Pascal Patch Sets (`madsteph74/pascallama.cpp`)
+
+If you are evaluating existing Pascal optimizations for `llama.cpp`, these two projects target **orthogonal subsystems and workload regimes** rather than competing on the same codepaths:
+
+| Dimension | [`madsteph74/pascallama.cpp`](https://github.com/madsteph74/pascallama.cpp) | `llama-cpp-sm61-optimizations` (This Repo) |
+| :--- | :--- | :--- |
+| **Scope** | 2-file config/header tweak (`mmq-config-pascal-dp4a.cuh`, `mmq-vec-dot.cuh`) | Dedicated `sm_61` CUDA kernels + dispatch (`fattn-dp4a-sm61.cuh`, `mul_mat_q_few_dp4a`, spill-audited MMQ tuning) |
+| **Core Mechanism** | Raises Pascal MMQ tile widths (`mmq_y = 96`) and enables `#pragma unroll` in MMQ inner loops | Eliminates standalone `Q8_0`/`Q4_0 -> FP16` KV staging via compressed shared-memory `dp4a` FlashAttention (`B = 1..8`, `D in {128, 256}`) and bridges the small-batch `B = 2..8` matmul gap |
+| **FlashAttention / KV** | Stock upstream behavior (retains `dequantize_block_*_f16` staging pass) | **2.0x faster quantized-KV FlashAttention** (`0 ms` FP16 staging overhead) |
+| **Primary Workload** | Bulk prompt prefill (`MMQ`), `ubatch <= 32` MoE expert caching, multi-P40 splits | Long-context decode (`q8_0` / `q4_0` KV), MTP / speculative verification (`pp = 2..8`), and small-batch multi-stream serving |
+
+**Compatibility note:** Patches 1 and 2 in this repository (FlashAttention and `mul_mat_q_few_dp4a`) touch completely separate files from `pascallama.cpp`. If experimenting with wider `mmq_y = 96` tiles and loop unrolling alongside this set, verify `-Xptxas=-v` reports `0 bytes spill stores/loads` across your target quantizations to avoid local-memory spill regressions on `sm_61`.
+
 ---
 
 ## Field Notes
