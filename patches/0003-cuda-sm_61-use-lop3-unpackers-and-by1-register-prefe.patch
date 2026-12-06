@@ -1,9 +1,14 @@
-From 6d7db93206b26e73128635523209391c03da842e Mon Sep 17 00:00:00 2001
+From 327c0d48374594c3e7d57e7890c075d045f88de1 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
-Date: Thu, 3 Dec 2026 03:00:40 -0500
+Date: Sat, 5 Dec 2026 21:41:26 -0500
 Subject: [PATCH 3/3] cuda(sm_61): use lop3 unpackers and by1 register prefetch
  in MMQ
 
+v2 refinements:
+- mmq.cuh: Gate use_y1_prefetch with !fallback && J >= 24, eliminating all 16
+  fallback=true stack spills vs ee46715 and restoring 4 blocks/SM without
+  wasted column loads on sparse J=8,16 MoE MUL_MAT_ID tiles while retaining
+  full J=64 prefill throughput.
 ---
  ggml/src/ggml-cuda/mmq-load-tiles.cuh | 20 +++++++++++++++
  ggml/src/ggml-cuda/mmq.cuh            | 37 ++++++++++++++++++++++++++-
@@ -77,7 +82,7 @@ index 9a5a6a4..643aaef 100644
  #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
              x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index 3bf2def..2685f48 100644
+index 3bf2def..57ca12c 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
 @@ -972,13 +972,17 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
@@ -87,7 +92,7 @@ index 3bf2def..2685f48 100644
 +    constexpr int nthreads_y = nwarps * warp_size;
 +    constexpr int y1_regs_n  = (J * MMQ_TILE_Y_K + nthreads_y - 1) / nthreads_y;
 +    constexpr bool use_y1_prefetch =
-+        type != GGML_TYPE_Q2_K && type != GGML_TYPE_IQ4_XS && !(fallback && type == GGML_TYPE_Q6_K);
++        !fallback && J >= 24 && type != GGML_TYPE_Q2_K && type != GGML_TYPE_IQ4_XS;
  
      for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
          load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);

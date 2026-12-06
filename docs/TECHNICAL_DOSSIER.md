@@ -143,7 +143,18 @@ Understanding what *regressed* on `sm_61` was as important as what improved:
 
 ---
 
-## 5. Credits & Acknowledgments
+## 5. v2 Regression Rectification & Full-Library Audit (`327c0d4`, `9` files `+1,444 / -6`)
+
+Superseding `v1` (`6d7db93`), commits `1a73383`, `782d0dc`, and `327c0d4` eliminate every GP102/GP104 regression and reduce new/increased spills across all `8,300` compiled CUDA kernels from `19` (`v1`) to **`0`** in both `MMQ=ON` and `MMQ=OFF` builds (full matrix in [`v2_regression_rectification.md`](../benchmarks/v2_regression_rectification.md)):
+
+1. **FlashAttention (`1a73383`):** Added `skip_masked_tiles` (`op_params[4] > 0` pre-`K` `__syncthreads_and`) + pre-`V` `__syncthreads_and` tile skip (`3.24x..17.78x` on `16K` QSA, `0.999x..2.064x` on `16K` SWA); routed `B=5..8` (`n_kv_eff > 2048` on `D=128` / `Hkv<=2` / `GQA%8==0`) and `D=128 GQA%8==0` (`n_kv_eff <= 512 || > 2048`) to `BEST_FATTN_KERNEL_TILE` (`cols_per_block=32`, 1 KV pass); guarded `!gqa_opt_applies` per-head masks (`0.658x -> 1.003x..1.007x`); restored stock `flash_attn_ext_vec` for `D=128 B=1` dense short KV (`<=512` or `Hkv<=2, <=1024`); and reverted `fattn-tile.cuh` (`nblocks 3 -> 2` had hurt `f16` KV `-33%` occupancy without reducing spills) and internal `flash_attn_ext_vec` body edits (eliminating `3` `fattn-vec` spills and restoring `<128,1,Q8_0,Q8_0>` `REG:144`).
+2. **Quantized ALU & `mmq-few` (`782d0dc`):** Added `mul_pow2_sub1_ptx` (`shl.b32 + sub.u32`) and `* 0x0081u` in `lop3-sm61.cuh` to avoid `sm_61` `16`-bit `XMAD`/`XMAD.PSL` chains (`Q3_K` MoE `IDP4A` `32 -> 16`, `XMAD=90 <= base 91`); reverted `Q4_K`/`Q5_K`/`IQ3_XXS` `vecdotq.cuh` overrides to restore `REG:79`/`REG:96` `MMVQ` occupancy (`UD-IQ3_XXS` `2K B=3` `nommq`: `-1.46% -> +1.82%`); guarded `mmq_few_use_dp4a` with `GGML_CUDA_CC_IS_NVIDIA(cc)`; and kept `210 B` 2B-aligned `Q6_K` on `MMVQ`.
+3. **MMQ Prefetch (`327c0d4`):** Gated `use_y1_prefetch` in `mmq.cuh` with `!fallback && J >= 24`, removing all `16` `fallback=true` stack spills and flipping `J=8,16` `IQ3_XXS` `MUL_MAT_ID` (`N=5..8`) from `0.929x..0.949x` to **`1.029x..1.050x`**.
+4. **Gate 1–3 Summary:** `0` new/increased spills across `8,300` kernels (`dp4a_sm61` `72/72` `STACK:0`, `mmq_few_dp4a` `18/18` `STACK:0`); `test-backend-ops` `22,409/22,409` pass on `CUDA0`; bit-exact WikiText-2 PPL (`7.9522` on `UD-Q3_K_XL`, `8.0845` on `UD-IQ3_XXS`); `Mean KLD` `-0.000001` (`f16` KV) / `0.000000` (`q8_0` KV) with `100.000%` same top-p; `llama-batched-bench` (`nommq`) `UD-IQ3_XXS` `+0.70%..+37.81%` (`q8_0` `2K..16K`), `+2.18%..+33.88%` (`q4_0` `16K`), `UD-Q3_K_XL` `+3.76%..+37.96%` (`q8_0` `16K`).
+
+---
+
+## 6. Credits & Acknowledgments
 
 - **Author & Validation Lead:** Kenneth Perry
 - **Lead Architectural & Planning Agent:** Gemini 4 Carbon (microarchitectural analysis, ablation design, qualification criteria, and review)

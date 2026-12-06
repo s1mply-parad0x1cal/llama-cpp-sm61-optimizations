@@ -1,15 +1,26 @@
-From 7f546c83f48f02594fcf298c6043886462d0d06b Mon Sep 17 00:00:00 2001
+From 782d0dcc5987ccbe6a5a6e4d0a9b760aa0815c27 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
-Date: Thu, 3 Dec 2026 02:46:00 -0500
+Date: Sat, 5 Dec 2026 21:41:26 -0500
 Subject: [PATCH 2/3] cuda(sm_61): add lop3 unpackers, enable ncols=1 fusion,
  and add dp4a mmq-few kernel
 
+v2 refinements:
+- lop3-sm61.cuh: Add mul_pow2_sub1_ptx / mul_pow2_sub1 (shl.b32 + sub.u32) to
+  replace constant multiplies (*63, *7, *255) that nvcc on sm_61 expanded into
+  16-bit XMAD/XMAD.PSL chains, plus 16-bit * 0x0081u nibble expansion,
+  eliminating Q3_K MoE ALU contention and reducing IDP4A count (32 -> 16) with
+  zero compiler warnings.
+- vecdotq.cuh: Revert sm61 lop3 overrides in vec_dot_q4_K_q8_1,
+  vec_dot_q5_K_q8_1, and vec_dot_iq3_xxs_q8_1 to restore exact base MMVQ
+  occupancy cliffs (N=3 Q4_K REG:79, 6 blk/SM; N=3 IQ3_XXS REG:96, 5 blk/SM).
+- mmq-few.cu: Add GGML_CUDA_CC_IS_NVIDIA(cc) guard on mmq_few_use_dp4a and keep
+  210B/2B-aligned Q6_K on MMVQ across N=1..8 (resolving N=7,8 slowdown).
 ---
  ggml/src/ggml-cuda/fusion.cu     |   4 +-
- ggml/src/ggml-cuda/lop3-sm61.cuh | 188 +++++++++
+ ggml/src/ggml-cuda/lop3-sm61.cuh | 215 ++++++++++
  ggml/src/ggml-cuda/mmq-few.cu    | 663 ++++++++++++++++++++++++++++++-
- ggml/src/ggml-cuda/vecdotq.cuh   |  48 +++
- 4 files changed, 899 insertions(+), 4 deletions(-)
+ ggml/src/ggml-cuda/vecdotq.cuh   |  24 ++
+ 4 files changed, 902 insertions(+), 4 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/lop3-sm61.cuh
 
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
@@ -29,10 +40,10 @@ index 0a31c21..92e058d 100644
      //we only support fusion for ncols_dst = 1
 diff --git a/ggml/src/ggml-cuda/lop3-sm61.cuh b/ggml/src/ggml-cuda/lop3-sm61.cuh
 new file mode 100644
-index 0000000..3fe9bcd
+index 0000000..85c9aac
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/lop3-sm61.cuh
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,215 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -104,6 +115,32 @@ index 0000000..3fe9bcd
 +    return sm61_lop3<LOP3_LUT_SELECT, consteval_only>(lo_val, hi_val, mask);
 +}
 +
++// Compute x * ((1u << shift) - 1u) == (x << shift) - x in 2 integer ALU ops (SHL + IADD),
++// preventing nvcc on sm_61 from strength-reducing * 63, * 7, * 255 into 16-bit XMAD chains.
++template <uint32_t shift>
++static __device__ __forceinline__ uint32_t mul_pow2_sub1_ptx(const uint32_t x) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    uint32_t tmp, out;
++    asm("shl.b32 %0, %2, %3;\n\tsub.u32 %1, %0, %2;" : "=&r"(tmp), "=r"(out) : "r"(x), "n"(shift));
++    return out;
++#else
++    return (x << shift) - x;
++#endif
++}
++
++template <uint32_t shift, bool consteval_only = false>
++static constexpr __host__ __device__ __forceinline__ uint32_t mul_pow2_sub1(const uint32_t x) {
++    if constexpr (consteval_only) {
++        return (x << shift) - x;
++    } else {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        return mul_pow2_sub1_ptx<shift>(x);
++#else
++        return (x << shift) - x;
++#endif
++    }
++}
++
 +// Convert Q3_K packed 2-bit low values (aligned at bits [1:0] per byte) and inverted
 +// hmask bit (aligned at bit 2 of each byte, where 1 indicates subtracting 4) directly
 +// into signed int8x4 in [-4, 3], eliminating __vsub4 / 0xFCFCFCFC compensation dp4a.
@@ -111,7 +148,7 @@ index 0000000..3fe9bcd
 +static constexpr __host__ __device__ __forceinline__ int sm61_q3_k_s8x4(
 +        const uint32_t vl_shifted, const uint32_t vh_inv_shifted) {
 +    // 0x04 * 63 = 0xFC: sign-extends bit 2 into bits [7:2] per byte without inter-byte carry.
-+    const uint32_t top6 = (vh_inv_shifted & 0x04040404u) * 63u;
++    const uint32_t top6 = mul_pow2_sub1<6, consteval_only>(vh_inv_shifted & 0x04040404u);
 +    return static_cast<int>(lop3_and_or<0x03030303u, consteval_only>(vl_shifted, top6));
 +}
 +
@@ -121,7 +158,7 @@ index 0000000..3fe9bcd
 +static constexpr __host__ __device__ __forceinline__ int sm61_q6_k_s8x4(
 +        const uint32_t ql_shifted, const uint32_t qh_shifted_left4) {
 +    // Bit 5 == 0 -> sign-extend bits [7:5] to 0xE0 (0x20 * 7 = 0xE0, zero inter-byte carry).
-+    const uint32_t top3    = ((~qh_shifted_left4) & 0x20202020u) * 7u;
++    const uint32_t top3    = mul_pow2_sub1<3, consteval_only>((~qh_shifted_left4) & 0x20202020u);
 +    const uint32_t b4_top3 = lop3_and_or<0x10101010u, consteval_only>(qh_shifted_left4, top3);
 +    return static_cast<int>(lop3_and_or<0x0F0F0F0Fu, consteval_only>(ql_shifted, b4_top3));
 +}
@@ -132,8 +169,9 @@ index 0000000..3fe9bcd
 +template <bool consteval_only = false>
 +static constexpr __host__ __device__ __forceinline__ int sm61_negate_pos_s8x4_nibble(
 +        const uint32_t grid_pos, const uint32_t sign_nibble) {
-+    const uint32_t s01  = ((sign_nibble & 0x0Fu) * 0x00204081u) & 0x01010101u;
-+    const uint32_t mask = s01 * 0xFFu;
++    const uint32_t t    = (sign_nibble & 0x03u) | ((sign_nibble & 0x0Cu) << 14);
++    const uint32_t s01  = (t * 0x0081u) & 0x01010101u;
++    const uint32_t mask = mul_pow2_sub1<8, consteval_only>(s01);
 +    return static_cast<int>((grid_pos ^ mask) + s01);
 +}
 +
@@ -222,7 +260,7 @@ index 0000000..3fe9bcd
 +
 +} // namespace ggml_cuda_sm61
 diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
-index 632ce4b..f707295 100644
+index 632ce4b..a459704 100644
 --- a/ggml/src/ggml-cuda/mmq-few.cu
 +++ b/ggml/src/ggml-cuda/mmq-few.cu
 @@ -4,6 +4,7 @@
@@ -250,7 +288,7 @@ index 632ce4b..f707295 100644
  }
  
 +static bool mmq_few_use_dp4a(const int cc) {
-+    return cc == GGML_CUDA_CC_DP4A;
++    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A;
 +}
 +
 +static constexpr __host__ __device__ bool mmq_few_dp4a_supported(const ggml_type type) {
@@ -901,13 +939,13 @@ index 632ce4b..f707295 100644
 +        switch (type) {
 +            case GGML_TYPE_Q3_K:
 +            case GGML_TYPE_Q4_K:
-+            case GGML_TYPE_Q5_K:
-+            case GGML_TYPE_Q6_K:    return 7;
++            case GGML_TYPE_Q5_K:    return 7;
 +            case GGML_TYPE_Q8_0:
 +            case GGML_TYPE_IQ3_XXS:
 +            case GGML_TYPE_IQ3_S:
 +            case GGML_TYPE_IQ4_NL:
 +            case GGML_TYPE_IQ4_XS:  return 8;
++            // GGML_TYPE_Q6_K (210B/block, 2B-aligned) stays on MMVQ across N=1..8.
 +            default:                return 0;
 +        }
 +    }
@@ -931,7 +969,7 @@ index 632ce4b..f707295 100644
      const int ncg          = ids ? 1 : mmq_few_ncg(ncols);
      const int nmt          = ids ? 1 : mmq_few_nmt(src0->type, ncg, src0->ne[1], fp4);
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index d5ff93b..04f2f7c 100644
+index d5ff93b..1c88f35 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
 @@ -1,6 +1,7 @@
@@ -999,63 +1037,7 @@ index d5ff93b..04f2f7c 100644
          }
  
          sumf += d8[i] * (sumi * sc);
-@@ -1003,8 +1021,15 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
-     const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
- 
-     uint16_t aux[2];
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-+    aux[0] = (uint16_t) ggml_cuda_sm61::lop3_select(
-+        s0 & 0x3f3fu, ggml_cuda_sm61::lop3_and_or<0x0f0fu>(s4, (s0 & 0xc0c0u) >> 2), hi);
-+    aux[1] = (uint16_t) ggml_cuda_sm61::lop3_select(
-+        s2 & 0x3f3fu, ggml_cuda_sm61::lop3_and_or<0x0f0fu>(s4 >> 4, (s2 & 0xc0c0u) >> 2), hi);
-+#else
-     aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
-     aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
-+#endif
-     const uint8_t * sc = (const uint8_t *)aux;
-     const uint8_t * m  = sc + 2;
- 
-@@ -1052,8 +1077,15 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
-     const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
- 
-     uint16_t aux[2];
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-+    aux[0] = (uint16_t) ggml_cuda_sm61::lop3_select(
-+        s0 & 0x3f3fu, ggml_cuda_sm61::lop3_and_or<0x0f0fu>(s4, (s0 & 0xc0c0u) >> 2), hi);
-+    aux[1] = (uint16_t) ggml_cuda_sm61::lop3_select(
-+        s2 & 0x3f3fu, ggml_cuda_sm61::lop3_and_or<0x0f0fu>(s4 >> 4, (s2 & 0xc0c0u) >> 2), hi);
-+#else
-     aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
-     aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
-+#endif
- 
-     const uint8_t * sc = (const uint8_t *)aux;
-     const uint8_t * m  = sc + 2;
-@@ -1245,6 +1277,15 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
- #pragma unroll
-     for (int l0 = 0; l0 < 8; l0 += 2) {
-         const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-+        const uint32_t signs8 = ggml_cuda_sm61::sm61_iq3xxs_signs8(aux32 >> (7*l0/2));
-+
-+        const int grid_l = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, signs8);
-+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
-+
-+        const int grid_h = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.y, signs8 >> 4);
-+        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
-+#else
-         const uint32_t signs = unpack_ksigns(aux32 >> (7*l0/2));
- 
-         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-@@ -1256,6 +1297,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
-         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
- 
-         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
-+#endif
- 
-         sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
-         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
-@@ -1291,11 +1333,17 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
+@@ -1291,11 +1309,17 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
              iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
              iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
  

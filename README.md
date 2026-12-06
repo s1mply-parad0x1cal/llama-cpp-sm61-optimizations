@@ -2,7 +2,9 @@
 
 Targeted `ggml-cuda` kernel optimizations for NVIDIA Pascal **Compute Capability `6.1` (`sm_61`)** GPUs (tested on GeForce GTX 1070 Founders Edition `8 GiB` GDDR5 @ `256 GB/s`, `llama.cpp` `ee46715` / `b12927`), delivering **`+38.9%..+40.0%`** isolated `llama-bench` verification microbatch throughput (`pp=2 @ d=16384`), up to **`+25.4%`** (`pp=8 @ d=16384`), and up to **`+19.3%`** long-context `q4_0` decode (`d=8192`), with **zero stack spills (`STACK:0`)**. In single-request `llama-server` `draft-mtp` tests, post-prefill generation speed reached up to **`+14.9%` `tg tok/s`** (**`+6.5%`** full-request wall-clock speedup on `5,255` prompt + `192` generated tokens), while several sampled (`temp=0.7`) and `n-max=3` cases ran slower (`0.933x..0.993x` `tg`) due to shifted draft acceptance (`+-5..7` pp) and greedy trajectory divergence (`DIFF!`), despite `0.0000` delta on a short 6-chunk (`3,072`-token) teacher-forced `llama-perplexity` check.
 
-All changes are confined strictly to `ggml/src/ggml-cuda/` (`10` files, `+1,417 / -19` lines) and gated to Pascal `dp4a` (`__CUDA_ARCH__ == 610` / `GGML_CUDA_CC_DP4A`), leaving non-Pascal CUDA, Vulkan, and CPU backends untouched.
+All changes are confined strictly to `ggml/src/ggml-cuda/` (`9` files, `+1,444 / -6` lines in the **v2** stack `327c0d4`) and gated to Pascal `dp4a` (`__CUDA_ARCH__ == 610` / `GGML_CUDA_CC_DP4A`), leaving non-Pascal CUDA, Vulkan, and CPU backends untouched.
+
+> **v2 Update (`327c0d4`):** Rectified all community GP102 (`GTX 1080 Ti`, `Tesla P40`) and GP104 microbenchmark regressions while eliminating **all `19` residual v1 stack spills vs `ee46715`** (`0` new/increased spills across all `8,300` compiled CUDA kernels in both `MMQ=ON` and default `MMQ=OFF` builds; `test-backend-ops` `22,409/22,409`; `KLD <= 5e-5` on `f16` and `q8_0` KV). See [`benchmarks/v2_regression_rectification.md`](./benchmarks/v2_regression_rectification.md) and [`docs/COMMUNITY_FEEDBACK.md`](./docs/COMMUNITY_FEEDBACK.md).
 
 ---
 
@@ -19,7 +21,8 @@ All changes are confined strictly to `ggml/src/ggml-cuda/` (`10` files, `+1,417 
 ## Headline Results (`Qwen3.5-9B-MTP` on GTX 1070 FE `8 GiB`)
 
 Baseline: upstream `llama.cpp` `ee46715` (`Release`, `-DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FORCE_MMQ=ON`).
-Patched: `ee46715` + [`patches/0001..0003`](./patches/) (`6d7db93`). Full dataset in [`benchmarks/phase4_comparison.md`](./benchmarks/phase4_comparison.md).
+Patched (`v1`): `ee46715` + `0001..0003` (`6d7db93`, full v1 dataset in [`benchmarks/phase4_comparison.md`](./benchmarks/phase4_comparison.md)).
+Patched (`v2`, current [`patches/0001..0003`](./patches/)): `ee46715` -> `327c0d4` (`+37.8%` `B=2 @ 16K` `llama-batched-bench`, `+39.1%` `pp=2 @ 16K` `llama-bench`, `3.2x..17.8x` on `16K` QSA sparse masks, zero `B=3`/`B=5..6`/`f16`/`Q6_K`/`MMID` regressions; full v2 dataset in [`benchmarks/v2_regression_rectification.md`](./benchmarks/v2_regression_rectification.md)).
 
 ### 1. Isolated Kernel & Verification Step Throughput (`llama-bench`, `r=5`)
 
@@ -53,17 +56,17 @@ Selected single-request server timings contrasting post-prefill generation (`tg 
 
 ---
 
-## What Changed (3 Focused Patches)
+## What Changed (3 Focused Patches — v2 `327c0d4`)
 
-1. **`patches/0001-cuda-sm_61-native-dp4a-GQA-FlashAttention-batch-1.8-.patch`** (`7d6a911`)
+1. **`patches/0001-cuda-sm_61-native-dp4a-GQA-FlashAttention-batch-1.8-.patch`** (`1a73383`)
    - Adds `flash_attn_ext_dp4a_sm61` (`D in {128, 256}`, `B = 1..8`, `Q8_0`/`Q4_0`/`Q4_1` KV) with compressed `KV_smem` staging (`2,560..8,704 B`/block), pure `int8x4` `__dp4a` on `Q8_0` K, algebraic `-8 * Q_ds.y` zero-point folded `__dp4a` on `Q4_0` K, and FP32 register `P * V` accumulation (avoiding Pascal's `1:64` FP16 throughput penalty).
-   - Eliminates `dequantize_block_q8_0_f16` (`920.34 ms -> 0 ms` on `nsys B=4, d=4096`) and cuts FlashAttention GPU time nearly in half (`1,899.73 -> 951.24 ms`, `1.997x`).
-2. **`patches/0002-cuda-sm_61-add-lop3-unpackers-enable-ncols-1-fusion-.patch`** (`7f546c8`)
-   - Adds compile-time verified `lop3.b32` bit-unpackers (`lop3-sm61.cuh`) wired into `vecdotq.cuh` (`Q3_K`, `Q5_K`, `Q6_K`, `IQ3_XXS`, `IQ3_S`, `Q4_K`/`Q5_K` scales).
+   - **v2:** Adds `skip_masked_tiles` (`__syncthreads_and` all-`-INFINITY` 32-row tile skip when `n_kv_max > 0`, giving **`3.24x..17.78x`** on `16K` QSA sparse attention) + zero-extra-barrier pre-`V` `__syncthreads_and` skip; routes `B=5..8` (`n_kv_eff > 2048` on `D=128` / `Hkv<=2` / `GQA%8==0`) and `D=128 GQA%8==0` (`n_kv_eff <= 512 || > 2048`) to `flash_attn_tile` cleanly; fixes the `!gqa_opt_applies` per-head mask dispatch bug; falls back to stock `flash_attn_ext_vec` for `D=128 B=1` dense short KV (`<=512` or `Hkv<=2, <=1024`); and drops unnecessary `fattn-tile.cuh` / `flash_attn_ext_vec` body changes to keep `f16` KV and `bf16`/`f16` `vec` spill-free.
+2. **`patches/0002-cuda-sm_61-add-lop3-unpackers-enable-ncols-1-fusion-.patch`** (`782d0dc`)
+   - Adds compile-time verified `lop3.b32` bit-unpackers (`lop3-sm61.cuh`) plus **v2** `mul_pow2_sub1_ptx` (`shl.b32 + sub.u32` replacing `*63, *7, *255` `XMAD` chains) and `* 0x0081u` 16-bit nibble expansion; keeps `Q4_K`/`Q5_K`/`IQ3_XXS` `vecdotq` on stock `MMVQ` to preserve `REG:79`/`REG:96` occupancy (`6`/`5` blk/SM at `N=3`).
    - Enables `ncols_dst == 1` RMSNorm/GLU kernel fusion on `sm_61` in `fusion.cu`.
-   - Adds register-streamed `mul_mat_q_few_dp4a` (`__launch_bounds__(128, 4)`, `0 B` weight/activation smem) dispatched at its empirical crossover (`min_ncols = 7` for `Q3_K..Q6_K`, `8` for `Q8_0, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS`).
-3. **`patches/0003-cuda-sm_61-use-lop3-unpackers-and-by1-register-prefe.patch`** (`6d7db93`)
-   - Extends `lop3-sm61.cuh` unpackers into `mmq-load-tiles.cuh` and adds `__CUDA_ARCH__ == 610` `by1` activation register prefetch (`use_y1_prefetch`) in `mmq.cuh` while maintaining `STACK:0` across all `132` active `mul_mat_q` instantiations.
+   - Adds register-streamed `mul_mat_q_few_dp4a` (`__launch_bounds__(128, 4)`, `0 B` weight/activation smem, guarded with `GGML_CUDA_CC_IS_NVIDIA`) dispatched at `min_ncols = 7` for `Q3_K, Q4_K, Q5_K` and `8` for `Q8_0, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS` (keeping `210 B` 2B-aligned `Q6_K` on `MMVQ`).
+3. **`patches/0003-cuda-sm_61-use-lop3-unpackers-and-by1-register-prefe.patch`** (`327c0d4`)
+   - Extends `lop3-sm61.cuh` unpackers into `mmq-load-tiles.cuh` and adds `__CUDA_ARCH__ == 610` `by1` activation register prefetch (`use_y1_prefetch`) in `mmq.cuh`, **v2-gated** with `!fallback && J >= 24` so all `16` `fallback=true` stack spills vanish and sparse `J=8,16` MoE `MUL_MAT_ID` retains `4` blocks/SM while keeping full `J=64` prefill gains.
 
 ### Key Negative Findings (Preserved in [`docs/TECHNICAL_DOSSIER.md`](./docs/TECHNICAL_DOSSIER.md))
 
