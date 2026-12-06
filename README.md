@@ -1,10 +1,10 @@
 # NVIDIA Pascal (`sm_61`) CUDA Optimizations for `llama.cpp`
 
-Targeted `ggml-cuda` kernel optimizations for NVIDIA Pascal **Compute Capability `6.1` (`sm_61`)** GPUs (tested on GeForce GTX 1070 Founders Edition `8 GiB` GDDR5 @ `256 GB/s`, `llama.cpp` `ee46715` / `b12927`), delivering **`+38.9%..+40.0%`** isolated `llama-bench` verification microbatch throughput (`pp=2 @ d=16384`), up to **`+25.4%`** (`pp=8 @ d=16384`), and up to **`+19.3%`** long-context `q4_0` decode (`d=8192`), with **zero stack spills (`STACK:0`)**. In single-request `llama-server` `draft-mtp` tests, post-prefill generation speed reached up to **`+14.9%` `tg tok/s`** (**`+6.5%`** full-request wall-clock speedup on `5,255` prompt + `192` generated tokens), while several sampled (`temp=0.7`) and `n-max=3` cases ran slower (`0.933x..0.993x` `tg`) due to shifted draft acceptance (`+-5..7` pp) and greedy trajectory divergence (`DIFF!`), despite `0.0000` delta on a short 6-chunk (`3,072`-token) teacher-forced `llama-perplexity` check.
+Targeted `ggml-cuda` kernel optimizations for NVIDIA Pascal **Compute Capability `6.1` (`sm_61`)** GPUs (tested on GeForce GTX 1070 Founders Edition `8 GiB` GDDR5 @ `256 GB/s`, upstream `llama.cpp` `ee46715` / `b12927` → current **v2** stack `327c0d4`), delivering **`+37.7%..+39.1%`** isolated `llama-bench` verification throughput (`pp=2 @ d=16384`), **`+37.8%..+38.0%`** `B=2 @ 16K` `llama-batched-bench`, up to **`+26.1%`** (`pp=8 @ d=16384`), and **`3.24x–17.78x`** on `16K` sparse QSA masks with **`0` new or increased register spills** across all `8,300` compiled CUDA kernels (`22,409/22,409` `test-backend-ops` on `CUDA0`, bit-exact WikiText-2 PPL, `Mean KLD <= 1e-6` on both `f16` and `q8_0` KV).
 
-All changes are confined strictly to `ggml/src/ggml-cuda/` (`9` files, `+1,444 / -6` lines in the **v2** stack `327c0d4`) and gated to Pascal `dp4a` (`__CUDA_ARCH__ == 610` / `GGML_CUDA_CC_DP4A`), leaving non-Pascal CUDA, Vulkan, and CPU backends untouched.
+All changes are confined strictly to `ggml/src/ggml-cuda/` (`9` files, `+1,444 / -6` lines in `327c0d4`) and gated cleanly (`__CUDA_ARCH__ == 610` / `GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A`), leaving non-Pascal CUDA, Vulkan, and CPU backends untouched.
 
-> **v2 Update (`327c0d4`):** Rectified all community GP102 (`GTX 1080 Ti`, `Tesla P40`) and GP104 microbenchmark regressions while eliminating **all `19` residual v1 stack spills vs `ee46715`** (`0` new/increased spills across all `8,300` compiled CUDA kernels in both `MMQ=ON` and default `MMQ=OFF` builds; `test-backend-ops` `22,409/22,409`; `KLD <= 5e-5` on `f16` and `q8_0` KV). See [`benchmarks/v2_regression_rectification.md`](./benchmarks/v2_regression_rectification.md) and [`docs/COMMUNITY_FEEDBACK.md`](./docs/COMMUNITY_FEEDBACK.md).
+> **Which patches to apply:** Use the current **v2 (`327c0d4`)** patches in [`patches/`](./patches/) — either the 3-commit `git am` series (`0001-*.patch`, `0002-*.patch`, `0003-*.patch`) **or** the single combined diff (`combined-sm61-ee46715-to-327c0d4.patch`), **not both**. All superseded v1 (`6d7db93`) patch files have been removed. See [`benchmarks/v2_regression_rectification.md`](./benchmarks/v2_regression_rectification.md) and [`docs/COMMUNITY_FEEDBACK.md`](./docs/COMMUNITY_FEEDBACK.md).
 
 ---
 
@@ -20,24 +20,28 @@ All changes are confined strictly to `ggml/src/ggml-cuda/` (`9` files, `+1,444 /
 
 ## Headline Results (`Qwen3.5-9B-MTP` on GTX 1070 FE `8 GiB`)
 
-Baseline: upstream `llama.cpp` `ee46715` (`Release`, `-DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FORCE_MMQ=ON`).
-Patched (`v1`): `ee46715` + `0001..0003` (`6d7db93`, full v1 dataset in [`benchmarks/phase4_comparison.md`](./benchmarks/phase4_comparison.md)).
-Patched (`v2`, current [`patches/0001..0003`](./patches/)): `ee46715` -> `327c0d4` (`+37.8%` `B=2 @ 16K` `llama-batched-bench`, `+39.1%` `pp=2 @ 16K` `llama-bench`, `3.2x..17.8x` on `16K` QSA sparse masks, zero `B=3`/`B=5..6`/`f16`/`Q6_K`/`MMID` regressions; full v2 dataset in [`benchmarks/v2_regression_rectification.md`](./benchmarks/v2_regression_rectification.md)).
+- **Baseline:** upstream `llama.cpp` `ee46715`
+- **Patched (current v2):** `ee46715` + [`patches/0001..0003`](./patches/) (`327c0d4`) — full Gate 1–3 dataset in [`benchmarks/v2_regression_rectification.md`](./benchmarks/v2_regression_rectification.md).
 
-### 1. Isolated Kernel & Verification Step Throughput (`llama-bench`, `r=5`)
+### 1. Isolated Kernel & Batched Throughput (`327c0d4`)
+
+`llama-bench` (`-DGGML_CUDA_FORCE_MMQ=ON`, `q8_0/q8_0` KV; `UD-IQ3_XXS` `p=1..8` @ `d=16384` uses `r=5`, `-b 8 -ub 8`; all `-b 512 -ub 512` runs use `r=3`):
 
 | Workload | KV Cache | `UD-Q4_K_XL` | `UD-Q3_K_XL` | `UD-IQ3_XXS` |
 |---|---|---:|---:|---:|
-| `tg=128` (`d=0`) | `q8_0/q8_0` | `26.63 -> 27.88` (**`+4.7%`**) | `28.93 -> 29.41` (**`+1.7%`**) | `27.23 -> 29.16` (**`+7.1%`**) |
-| `tg=64` (`d=16384`) | `q8_0/q8_0` | `22.93 -> 25.64` (**`+11.8%`**) | `24.78 -> 27.02` (**`+9.1%`**) | `23.38 -> 26.44` (**`+13.1%`**) |
-| `tg=64` (`d=8192`) | `q4_0/q4_0` | `22.83 -> 26.78` (**`+17.3%`**) | `24.63 -> 28.31` (**`+15.0%`**) | `23.29 -> 27.77` (**`+19.3%`**) |
-| `pp=2` (`d=16384`, isolated `ub=8`) | `q8_0/q8_0` | `32.28 -> 44.96` (**`+39.3%`**) | `32.90 -> 46.06` (**`+40.0%`**) | `32.23 -> 44.75` (**`+38.9%`**) |
-| `pp=8` (`d=16384`, batch `8`) | `q8_0/q8_0` | `79.37 -> 95.71` (**`+20.6%`**) | `79.90 -> 100.20` (**`+25.4%`**) | `79.12 -> 86.01` (**`+8.7%`**) |
-| `pp=512` (`d=0`, bulk prefill) | `q8_0/q8_0` | `538.57 -> 541.47` (`+0.5%`) | `502.76 -> 508.31` (`+1.1%`) | `608.49 -> 616.48` (`+1.3%`) |
+| `tg=128` (`d=0`) | `q8_0/q8_0` | `26.60 -> 27.94` (**`+5.1%`**) | `29.22 -> 29.66` (**`+1.5%`**) | `27.48 -> 28.96` (**`+5.4%`**) |
+| `tg=64` (`d=16384`) | `q8_0/q8_0` | `23.10 -> 25.78` (**`+11.6%`**) | `25.00 -> 27.26` (**`+9.1%`**) | `23.60 -> 26.62` (**`+12.8%`**) |
+| `pp=1` (`d=16384`) | `q8_0/q8_0` | `22.80 -> 25.70` (**`+12.7%`**) | `24.78 -> 27.36` (**`+10.4%`**) | `23.44 -> 26.72` (**`+14.0%`**) |
+| `pp=2` (`d=16384`) | `q8_0/q8_0` | `32.50 -> 45.00` (**`+38.5%`**) | `33.15 -> 46.12` (**`+39.1%`**) | `32.24 -> 44.38` (**`+37.7%`**) |
+| `pp=3` (`d=16384`) | `q8_0/q8_0` | `53.55 -> 60.23` (**`+12.5%`**) | `54.45 -> 61.30` (**`+12.6%`**) | `52.19 -> 58.17` (**`+11.5%`**) |
+| `pp=8` (`d=16384`) | `q8_0/q8_0` | `79.45 -> 100.21` (**`+26.1%`**) | `80.34 -> 101.05` (**`+25.8%`**) | `78.96 -> 86.53` (**`+9.6%`**) |
+| `pp=512` (`d=0`) | `q8_0/q8_0` | `528.25 -> 531.57` (`+0.6%`) | `514.86 -> 512.71` (`-0.4%`) | `628.03 -> 620.67` (`-1.2%`* ) |
 
-### 2. End-to-End `llama-server` (`draft-mtp`) Throughput vs. Request Latency (`r=1`, `cache_prompt: false`)
+*\*In the unmatched `UD-IQ3_XXS d=0` run, `base` started at `42 °C` and `v2` started at `70 °C`; in thermally matched `llama-batched-bench` (`nommq`), `v2` beats `base` across all `npp = 2048..16384` (`+0.4%..+1.0%` `pp`, **`+0.70%..+37.81%`** `tg` for `UD-IQ3_XXS q8_0`, **`+2.18%..+33.88%`** for `q4_0` `16K`, and **`+3.76%..+37.96%`** for `UD-Q3_K_XL q8_0 16K` across `B = 1..8`).*
 
-Selected single-request server timings contrasting post-prefill generation (`tg tok/s`, acceptance %) against total HTTP request wall time (`wall_s`, which includes uncached prompt prefill — all 18 rows in [`benchmarks/phase4_comparison.md`](./benchmarks/phase4_comparison.md)):
+### 2. Historical `llama-server` (`draft-mtp`) Throughput vs. Request Latency (`6d7db93`, `r=1`, `cache_prompt: false`)
+
+Selected single-request server timings from the initial Phase 4 (`6d7db93`) study contrasting post-prefill generation (`tg tok/s`, acceptance %) against total HTTP request wall time (`wall_s`, which includes uncached prompt prefill — all 18 rows preserved for reference in [`benchmarks/phase4_comparison.md`](./benchmarks/phase4_comparison.md)):
 
 | Model (`draft-mtp`) | Case (`pp_n` / `tg_n`) | `tg tok/s` (`acc`) | `tg` Ratio | Request `wall_s` | Wall Speedup | Parity |
 |---|---|---:|---:|---:|---:|---|
@@ -57,6 +61,12 @@ Selected single-request server timings contrasting post-prefill generation (`tg 
 ---
 
 ## What Changed (3 Focused Patches — v2 `327c0d4`)
+
+### Patch Files in `patches/` (Pick One Method)
+
+- **Method 1 — 3-commit series (`git am -3`, recommended):** Apply `patches/0001-*.patch`, `patches/0002-*.patch`, and `patches/0003-*.patch` in order (`1a73383`, `782d0dc`, `327c0d4`).
+- **Method 2 — Single combined diff (`git apply`):** Apply `patches/combined-sm61-ee46715-to-327c0d4.patch` (identical `9`-file `+1,444 / -6` diff).
+- **Important:** Apply **either** `0001..0003` **or** `combined-sm61-ee46715-to-327c0d4.patch` — **never both**. All superseded v1 (`6d7db93`) patches have been removed.
 
 1. **`patches/0001-cuda-sm_61-native-dp4a-GQA-FlashAttention-batch-1.8-.patch`** (`1a73383`)
    - Adds `flash_attn_ext_dp4a_sm61` (`D in {128, 256}`, `B = 1..8`, `Q8_0`/`Q4_0`/`Q4_1` KV) with compressed `KV_smem` staging (`2,560..8,704 B`/block), pure `int8x4` `__dp4a` on `Q8_0` K, algebraic `-8 * Q_ds.y` zero-point folded `__dp4a` on `Q4_0` K, and FP32 register `P * V` accumulation (avoiding Pascal's `1:64` FP16 throughput penalty).
@@ -93,9 +103,13 @@ Use [`AGENT_ADOPT_PROMPT.md`](./AGENT_ADOPT_PROMPT.md) to have a coding agent:
 ```bash
 # 1. Create a clean isolated worktree on upstream llama.cpp (ee46715 recommended)
 git -C /path/to/llama.cpp worktree add -b sm61-opt /path/to/worktree ee46715
+
+# Apply EITHER the 3-commit series:
 git -C /path/to/worktree am -3 /path/to/llama-cpp-sm61-optimizations/patches/0001-*.patch \
                               /path/to/llama-cpp-sm61-optimizations/patches/0002-*.patch \
                               /path/to/llama-cpp-sm61-optimizations/patches/0003-*.patch
+# OR the equivalent single combined patch (do NOT apply both):
+# git -C /path/to/worktree apply /path/to/llama-cpp-sm61-optimizations/patches/combined-sm61-ee46715-to-327c0d4.patch
 
 # 2. Build Release for sm_61 with MMQ enabled (add -DGGML_VULKAN=ON etc. if co-serving)
 cmake -S /path/to/worktree -B /path/to/worktree/build-sm61 -G Ninja \

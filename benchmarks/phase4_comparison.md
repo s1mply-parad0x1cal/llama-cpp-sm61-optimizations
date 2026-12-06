@@ -1,8 +1,11 @@
-# Phase 4 Benchmark Comparison (`ee46715` Baseline vs `6d7db93` `sm_61` Stack)
+# Phase 4 Benchmark Comparison (`ee46715` Baseline vs Historical v1 `6d7db93` `sm_61` Stack)
+
+> [!NOTE]
+> **Historical v1 Reference:** This file records the initial `6d7db93` (`v1`) validation dataset and `draft-mtp` `llama-server` study. The superseded `v1` patch files have been removed from `patches/`, which now ships the updated **`327c0d4` (`v2`)** stack (`0001..0003` or `combined-sm61-ee46715-to-327c0d4.patch`). See [`v2_regression_rectification.md`](./v2_regression_rectification.md) for all current `327c0d4` Gate 1–3 measurements.
 
 - **GPU:** NVIDIA GeForce GTX 1070 Founders Edition (`sm_61`, `8,192 MiB` GDDR5 @ `256 GB/s`, CUDA `CUDA0`, single-GPU `llama-bench` and `llama-server`)
 - **Base Commit:** Upstream `llama.cpp` `ee46715` (`b12927`)
-- **Patched Stack:** `6d7db93` (`0001..0003` under `patches/`)
+- **Historical Patched Stack (`v1`):** `6d7db93` (superseded by `327c0d4` in `patches/`)
 - **Build Configuration:** `Release`, `-DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FORCE_MMQ=ON`
 - **Test Models:** `Qwen3.5-9B-MTP` (`UD-Q4_K_XL`, `UD-Q3_K_XL`, `UD-IQ3_XXS`) with `draft-mtp` speculative decoding
 - **Isolated `llama-bench` rows (`r=5`):** Measure microbatch verification (`pp=1..8`) and pure prefill/decode kernel throughput without HTTP or speculative draft overhead.

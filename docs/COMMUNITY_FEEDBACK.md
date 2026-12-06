@@ -1,10 +1,10 @@
 # Community Feedback & External Benchmark Log
 
-Local log of third-party hardware reports, verification runs, and follow-up triage items for the `sm_61` patch stack (`0001`–`0003` on upstream `llama.cpp` `ee46715`).
+Local log of third-party hardware reports, verification runs, and v2 resolution for the `sm_61` patch stack. Initial reports below evaluated the superseded **v1** stack (`6d7db93`); those findings have since been rectified in the current **v2** stack (`327c0d4`) now shipped in [`patches/`](../patches/).
 
 ---
 
-## 2026-12-04 — `u/jtablerd` (GTX 1080 Ti / GP102)
+## 2026-12-04 — `u/jtablerd` (GTX 1080 Ti / GP102, Initial v1 `6d7db93` Stack)
 
 ### Environment & Build
 - **Hardware:** NVIDIA GeForce GTX 1080 Ti (`GP102`, `sm_61`), Intel i7-8700K, PCIe 3.0 x8
@@ -58,8 +58,8 @@ Local log of third-party hardware reports, verification runs, and follow-up tria
 
 ## Local Triage & Watch-Items
 
-1. **Confirming the `B=5..6` quantized-KV regression mechanism (HIGH — watch for rectification):**
-   - Verified against [0001-cuda-sm_61-native-dp4a-GQA-FlashAttention-batch-1.8-.patch](../patches/0001-cuda-sm_61-native-dp4a-GQA-FlashAttention-batch-1.8-.patch):
+1. **Confirming the `B=5..6` quantized-KV regression mechanism (initial v1 triage — resolved in v2 `327c0d4`):**
+   - Verified against the initial **v1** `0001` patch (`7d6a911`, superseded by `1a73383` in [0001-cuda-sm_61-native-dp4a-GQA-FlashAttention-batch-1.8-.patch](../patches/0001-cuda-sm_61-native-dp4a-GQA-FlashAttention-batch-1.8-.patch)):
      - `ggml_cuda_get_best_fattn_kernel` (`fattn.cu`) raises the `BEST_FATTN_KERNEL_VEC` cutoff from `Q->ne[1] <= 2` to `Q->ne[1] <= 8` when `dp4a_sm61_supported` is true.
      - `ggml_cuda_flash_attn_ext_vec_case` (`fattn-vec.cuh`) routes `gqa_opt_applies && gqa_ratio % 4 == 0` with `Q->ne[1] >= 3` to `<D, 4, 4>`.
    - Consequently, `B=5` and `B=6` launch **2 `blockIdx.x` tiles** of `<D, 4, 4>`, streaming the entire KV cache twice per head group while masking off 3/4 (`B=5`) or 2/4 (`B=6`) of the query slots in the second tile. At 16K context, that extra full KV pass outweighs the `dp4a` kernel advantage over `fattn-tile`.

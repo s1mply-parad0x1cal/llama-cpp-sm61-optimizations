@@ -1,5 +1,8 @@
 # Iteration 4 A/B: Split `K_smem + V_smem` (`4 -> 2` Barriers/Tile) vs `6d7db93` Single-Buffer
 
+> [!NOTE]
+> **Architectural Ablation Record:** This ablation was performed during the initial `6d7db93` (`v1`) campaign and its conclusion (retaining single-buffered `KV_smem`) remains active in the current **`327c0d4` (`v2`)** `patches/0001-*.patch`. Superseded `v1` patch files have been removed from `patches/`; see [`v2_regression_rectification.md`](./v2_regression_rectification.md) for current `v2` results.
+
 ## 1. Register / Shared Memory Comparison (`D = 256, softcap = 0`)
 
 | Shape (`D, nc1, nc2`) | KV | Before (`6d7db93`) REG / SHM | After (Split) REG / SHM | Occupancy Tier |

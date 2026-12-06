@@ -21,14 +21,15 @@ Follow these 5 phases strictly in order:
 1. Create a clean, isolated git worktree from my `llama.cpp` repository branched at my live deployed commit (or `HEAD` if uncommitted/untagged — warn me if the checkout has local modifications):
    - Do not modify my main checkout or live binaries.
 2. Prepare a clean baseline reference binary matching my live build flags (either reuse my existing untouched deployed binary via a read-only symlink/wrapper or build a matched baseline worktree build if none is cleanly callable for `llama-bench` / `test-backend-ops` / `llama-perplexity`).
-3. Apply `patches/0001-*.patch`, `patches/0002-*.patch`, and `patches/0003-*.patch` in order (`git am -3`) inside the new isolated worktree:
-   - If my `llama.cpp` commit matches `ee46715`, all 3 patches should apply cleanly.
-   - If upstream `ggml/src/ggml-cuda/` has drifted and `git am` reports conflicts, resolve minimally while strictly preserving these tested `sm_61` invariants:
-     - Scope new paths with `cc == GGML_CUDA_CC_DP4A` / `__CUDA_ARCH__ == 610` so non-Pascal CUDA, Vulkan, and CPU paths remain completely untouched.
-     - Keep single-buffered `KV_smem` (`__launch_bounds__(128, 2)`) in `fattn-dp4a-sm61.cuh` (do not split `K_smem + V_smem`; it hurts `B=4` more than it helps `B=1`).
-     - Keep `mmvq.cu`'s native `(j, i)` loop order (do not swap to `(i, j)` — it inflates `ncols=4..8` registers and hurts `pp4`).
-     - Keep `mul_mat_q_few_dp4a` at `__launch_bounds__(128, 4)`, `GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A`, and `min_ncols = 7` (`Q3_K..Q5_K`) / `8` (`Q8_0, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS`), keeping `Q6_K` (`210 B`) on `MMVQ`.
-     - Gate `use_y1_prefetch` in `mmq.cuh` with `!fallback && J >= 24`, and do NOT add `#pragma unroll` to `k01` in `mmq-vec-dot.cuh` (it causes `STACK` spills at `J=64` prefill).
+3. Apply the current v2 (`327c0d4`) patch set — **either** `patches/0001-*.patch`, `patches/0002-*.patch`, and `patches/0003-*.patch` in order (`git am -3`), **or** the single combined diff `patches/combined-sm61-ee46715-to-327c0d4.patch` (`git apply`), **never both** — inside the new isolated worktree:
+   - If my `llama.cpp` commit matches `ee46715`, the v2 patches should apply cleanly.
+   - If upstream `ggml/src/ggml-cuda/` has drifted and `git am` reports conflicts, resolve minimally while strictly preserving these tested `sm_61` v2 invariants:
+     - Scope new paths with `cc == GGML_CUDA_CC_DP4A` / `__CUDA_ARCH__ == 610` (and `GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A` in `mmq_few_use_dp4a`) so non-Pascal CUDA, Vulkan, and CPU paths remain completely untouched.
+     - Keep single-buffered `KV_smem` (`__launch_bounds__(128, 2)`), `skip_masked_tiles` (`op_params[4] > 0` pre-`K` `__syncthreads_and`), and pre-`V` `__syncthreads_and` tile skip in `fattn-dp4a-sm61.cuh`.
+     - Preserve the v2 FA dispatch guards: `B = 5..8` (`n_kv_eff > 2048` on `D = 128`, `Hkv <= 2`, or `GQA % 8 == 0`) and `D = 128 GQA % 8 == 0` (`n_kv_eff <= 512 || > 2048`) routing to `BEST_FATTN_KERNEL_TILE` in `fattn.cu`; `kv_mask_aligned` check on `gqa_ratio == 1` and dense `D = 128 B = 1` short-KV fallback (`<= 512` or `Hkv <= 2, <= 1024`) in `fattn-vec.cuh`; leave `fattn-tile.cuh` and the internal `flash_attn_ext_vec` body untouched.
+     - Keep `mul_pow2_sub1_ptx` (`shl.b32 + sub.u32`) in `lop3-sm61.cuh` (avoiding `* 63u`, `* 7u`, `* 255u` `XMAD` chains), keep `vecdotq.cuh` on upstream for `Q4_K`/`Q5_K`/`IQ3_XXS`, and keep `mmvq.cu`'s native `(j, i)` loop order (do not swap to `(i, j)` — it inflates `ncols = 4..8` registers and hurts `pp4`).
+     - Keep `mul_mat_q_few_dp4a` at `__launch_bounds__(128, 4)` and `min_ncols = 7` (`Q3_K..Q5_K`) / `8` (`Q8_0, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS`), keeping `Q6_K` (`210 B`) on `MMVQ`.
+     - Gate `use_y1_prefetch` in `mmq.cuh` with `!fallback && J >= 24`, and do NOT add `#pragma unroll` to `k01` in `mmq-vec-dot.cuh` (it causes `STACK` spills at `J = 64` prefill).
 
 ## Phase 3: Isolated Build, Register/Spill Audit & Unit Tests
 1. Build in a clean Release build directory inside the worktree using my live CMake flags plus `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FORCE_MMQ=ON`. If `GGML_CUDA_FA_QUANTS` is set in my live flags, ensure at least `q8_0-q8_0` and `q4_0-q4_0` (plus my existing types) are included so `flash_attn_ext_dp4a_sm61` compiles cleanly.
