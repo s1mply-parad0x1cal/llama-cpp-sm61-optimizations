@@ -1,5 +1,8 @@
 # v2 Regression Rectification & GP102/GP104 Verification (`ee46715` vs `v1 6d7db93` vs `v2 327c0d4`)
 
+> [!NOTE]
+> **Historical Reference:** `v2` (`327c0d4`) has since been superseded by the **`v3` (`e5e44bf`)** rectification release resolving `Q3_K` `MMVQ` `B=1` register occupancy, `MUL_MAT_ID` MoE fusion `STACK:16` spills (`IQ2_XS` / `Q3_K`), and `kpool = 4` QSA sparse-mask compaction. See [v3_p40_moe_qsa_rectification.md](./v3_p40_moe_qsa_rectification.md) for current results.
+
 - **Base Commit:** Upstream `llama.cpp` `ee46715` (`b12927`)
 - **v1 Patch Stack (superseded):** `6d7db93` (`10` files, `+1,417 / -19` lines)
 - **v2 Patch Stack:** `1a73383`, `782d0dc`, `327c0d4` (`9` files under `ggml/src/ggml-cuda/`, `+1,444 / -6` lines)

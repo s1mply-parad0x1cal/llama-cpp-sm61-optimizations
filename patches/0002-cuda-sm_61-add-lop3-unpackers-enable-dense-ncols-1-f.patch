@@ -1,40 +1,34 @@
-From 782d0dcc5987ccbe6a5a6e4d0a9b760aa0815c27 Mon Sep 17 00:00:00 2001
+From 2d14824dd07b83a92dc1d8f638d445173dcd29c1 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
-Date: Sat, 5 Dec 2026 21:41:26 -0500
-Subject: [PATCH 2/3] cuda(sm_61): add lop3 unpackers, enable ncols=1 fusion,
- and add dp4a mmq-few kernel
+Date: Sun, 6 Dec 2026 18:26:01 -0500
+Subject: [PATCH 2/3] cuda(sm_61): add lop3 unpackers, enable dense ncols=1
+ fusion, and add dp4a mmq-few kernel
 
-v2 refinements:
-- lop3-sm61.cuh: Add mul_pow2_sub1_ptx / mul_pow2_sub1 (shl.b32 + sub.u32) to
-  replace constant multiplies (*63, *7, *255) that nvcc on sm_61 expanded into
-  16-bit XMAD/XMAD.PSL chains, plus 16-bit * 0x0081u nibble expansion,
-  eliminating Q3_K MoE ALU contention and reducing IDP4A count (32 -> 16) with
-  zero compiler warnings.
-- vecdotq.cuh: Revert sm61 lop3 overrides in vec_dot_q4_K_q8_1,
-  vec_dot_q5_K_q8_1, and vec_dot_iq3_xxs_q8_1 to restore exact base MMVQ
-  occupancy cliffs (N=3 Q4_K REG:79, 6 blk/SM; N=3 IQ3_XXS REG:96, 5 blk/SM).
-- mmq-few.cu: Add GGML_CUDA_CC_IS_NVIDIA(cc) guard on mmq_few_use_dp4a and keep
-  210B/2B-aligned Q6_K on MMVQ across N=1..8 (resolving N=7,8 slowdown).
+v3 refinements:
+- vecdotq.cuh: Keep single-op lop3_and_or in vec_dot_q5_K_q8_1_impl_vmmq (reducing VMMQ registers) while preserving exact upstream MMVQ register counts on Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS, and IQ3_S (eliminating Q3_K N=1 REG 82->92 and Q6_K/IQ3_S occupancy cliffs).
+- fusion.cu: Restrict sm_61 fusion strictly to GGML_OP_MUL_MAT (ncols_dst == 1), eliminating MUL_MAT_ID MoE mul_mat_vec_q_moe<*,2,true> STACK:16 register spills on IQ2_XS, Q3_K, IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S, IQ1_M, and TQ2_0 while retaining dense B=1 fusion gains.
+- lop3-sm61.cuh / mmq-few.cu: Retain PTX mul_pow2_sub1_ptx helpers (0 compiler warnings), GGML_CUDA_CC_IS_NVIDIA(cc) guard, Q6_K MMVQ routing, and mul_mat_q_few_dp4a for B=7..8.
 ---
- ggml/src/ggml-cuda/fusion.cu     |   4 +-
+ ggml/src/ggml-cuda/fusion.cu     |   5 +-
  ggml/src/ggml-cuda/lop3-sm61.cuh | 215 ++++++++++
  ggml/src/ggml-cuda/mmq-few.cu    | 663 ++++++++++++++++++++++++++++++-
- ggml/src/ggml-cuda/vecdotq.cuh   |  24 ++
- 4 files changed, 902 insertions(+), 4 deletions(-)
+ ggml/src/ggml-cuda/vecdotq.cuh   |   8 +
+ 4 files changed, 887 insertions(+), 4 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/lop3-sm61.cuh
 
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 0a31c21..92e058d 100644
+index 0a31c21..85424a1 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
-@@ -161,8 +161,8 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+@@ -161,8 +161,9 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
      bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
                               (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32;
  
 -    // fusion is not universally faster on Pascal
 -    if (cc < GGML_CUDA_CC_VOLTA) {
-+    // fusion is not universally faster on pre-Pascal; benchmark ncols_dst=1 fusion on sm_61
-+    if (cc < GGML_CUDA_CC_VOLTA && cc != GGML_CUDA_CC_DP4A) {
++    // fusion is not universally faster on pre-Volta; enable dense ncols_dst=1 MUL_MAT fusion on sm_61,
++    // while keeping MUL_MAT_ID (where mul_mat_vec_q_moe<..., true> spills registers on Pascal) unfused.
++    if (cc < GGML_CUDA_CC_VOLTA && !(GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A && tensor->op == GGML_OP_MUL_MAT)) {
          return false;
      }
      //we only support fusion for ncols_dst = 1
@@ -969,7 +963,7 @@ index 632ce4b..a459704 100644
      const int ncg          = ids ? 1 : mmq_few_ncg(ncols);
      const int nmt          = ids ? 1 : mmq_few_nmt(src0->type, ncg, src0->ne[1], fp4);
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index d5ff93b..1c88f35 100644
+index d5ff93b..b883902 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
 @@ -1,6 +1,7 @@
@@ -980,25 +974,7 @@ index d5ff93b..1c88f35 100644
  
  #include <cstdint>
  
-@@ -466,12 +467,17 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
-         int sumi = 0;
- #pragma unroll
-         for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-+            const int v = ggml_cuda_sm61::sm61_q3_k_s8x4(uint32_t(vl[j]) >> (2*i), (uint32_t(~vh[j]) >> i) << 2);
-+            sumi = ggml_cuda_dp4a(v, u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
-+#else
-             const int vil = (vl[j] >> (2*i)) & 0x03030303;
-             const int vih = ((vh[j] >> i) << 2) & 0x04040404;
- 
-             // (vil | vih) - 4 for each byte, the - 4 is done by the second dp4a
-             sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
-             sumi = ggml_cuda_dp4a(0xFCFCFCFC, u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi);
-+#endif
-         }
- 
-         sumf += d8[i] * (sumi * sc);
-@@ -571,6 +577,12 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
+@@ -571,6 +572,12 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
  
  #pragma unroll
      for (int i = 0; i < QR5_K; ++i) {
@@ -1011,7 +987,7 @@ index d5ff93b..1c88f35 100644
          const int vl0i = (vl[0] >> (4*i)) & 0x0F0F0F0F;
          const int vl1i = (vl[1] >> (4*i)) & 0x0F0F0F0F;
  
-@@ -579,6 +591,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
+@@ -579,6 +586,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
  
          const int v0i = vl0i | vh0i;
          const int v1i = vl1i | vh1i;
@@ -1019,42 +995,6 @@ index d5ff93b..1c88f35 100644
  
          const int dot1 = ggml_cuda_dp4a(v0i, u[2*i+0], ggml_cuda_dp4a(v1i, u[2*i+1], 0)); // SIMD dot product
          const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+0], ggml_cuda_dp4a(0x01010101, u[2*i+1], 0)); // sum of u
-@@ -638,12 +651,17 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
-         int sumi = 0;
- #pragma unroll
-         for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-+            const int v = ggml_cuda_sm61::sm61_q6_k_s8x4(uint32_t(vl[j]) >> (4*i), (uint32_t(vh[j]) >> (4*i)) << 4);
-+            sumi = ggml_cuda_dp4a(v, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
-+#else
-             const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
-             const int vih = ((vh[j] >> (4*i)) << 4) & 0x30303030;
- 
-             // (vil | vih) - 32 for each byte, the - 32 is done by the second dp4a
-             sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
-             sumi = ggml_cuda_dp4a(0xE0E0E0E0, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
-+#endif
-         }
- 
-         sumf += d8[i] * (sumi * sc);
-@@ -1291,11 +1309,17 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
-             iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
-             iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
- 
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-+        const uint32_t sp = signs_packed_8[l0/2];
-+        const int grid_l = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, sp);
-+        const int grid_h = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.y, sp >> 4);
-+#else
-         const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
-         const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
- 
-         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
-+#endif
- 
-         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
-         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
 -- 
 2.56.1
 

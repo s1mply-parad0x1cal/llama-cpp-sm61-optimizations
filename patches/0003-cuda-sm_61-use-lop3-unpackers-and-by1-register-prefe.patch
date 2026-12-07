@@ -1,4 +1,4 @@
-From 327c0d48374594c3e7d57e7890c075d045f88de1 Mon Sep 17 00:00:00 2001
+From e5e44bf95b7646fb5943c78710c10eecd953cd04 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
 Date: Sat, 5 Dec 2026 21:41:26 -0500
 Subject: [PATCH 3/3] cuda(sm_61): use lop3 unpackers and by1 register prefetch

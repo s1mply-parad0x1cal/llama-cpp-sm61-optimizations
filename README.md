@@ -1,10 +1,10 @@
 # NVIDIA Pascal (`sm_61`) CUDA Optimizations for `llama.cpp`
 
-Targeted `ggml-cuda` kernel optimizations for NVIDIA Pascal **Compute Capability `6.1` (`sm_61`)** GPUs (tested on GeForce GTX 1070 Founders Edition `8 GiB` GDDR5 @ `256 GB/s`, upstream `llama.cpp` `ee46715` / `b12927` → current **v2** stack `327c0d4`), delivering **`+37.7%..+39.1%`** isolated `llama-bench` verification throughput (`pp=2 @ d=16384`), **`+37.8%..+38.0%`** `B=2 @ 16K` `llama-batched-bench`, up to **`+26.1%`** (`pp=8 @ d=16384`), and **`3.24x–17.78x`** on `16K` sparse QSA masks with **`0` new or increased register spills** across all `8,300` compiled CUDA kernels (`22,409/22,409` `test-backend-ops` on `CUDA0`, bit-exact WikiText-2 PPL, `Mean KLD <= 1e-6` on both `f16` and `q8_0` KV).
+Targeted `ggml-cuda` kernel optimizations for NVIDIA Pascal **Compute Capability `6.1` (`sm_61`)** GPUs (tested on GeForce GTX 1070 Founders Edition `8 GiB` GDDR5 @ `256 GB/s`, upstream `llama.cpp` `ee46715` / `b12927` → current **v3** stack `e5e44bf`), delivering **`+38.1%..+38.6%`** isolated `llama-bench` verification throughput (`pp=2 @ d=16384`), **`+36.7%..+37.2%`** `B=2 @ 16K` `llama-batched-bench`, up to **`+26.3%`** (`pp=8 @ d=16384`), and **`4.19x–22.67x`** on `16K` `kpool=4` sparse QSA masks with **`0` new or increased register spills** across all `8,304` compiled CUDA kernels (`22,409/22,409` `test-backend-ops` on `CUDA0`, `48/48` sparse compaction checks, bit-exact WikiText-2 PPL, `Mean KLD <= 1e-6` on both `f16` and `q8_0` KV).
 
-All changes are confined strictly to `ggml/src/ggml-cuda/` (`9` files, `+1,444 / -6` lines in `327c0d4`) and gated cleanly (`__CUDA_ARCH__ == 610` / `GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A`), leaving non-Pascal CUDA, Vulkan, and CPU backends untouched.
+All changes are confined strictly to `ggml/src/ggml-cuda/` (`9` files, `+1,476 / -10` lines in `e5e44bf`) and gated cleanly (`__CUDA_ARCH__ == 610` / `GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A`), leaving non-Pascal CUDA, Vulkan, and CPU backends untouched.
 
-> **Which patches to apply:** Use the current **v2 (`327c0d4`)** patches in [`patches/`](./patches/) — either the 3-commit `git am` series (`0001-*.patch`, `0002-*.patch`, `0003-*.patch`) **or** the single combined diff (`combined-sm61-ee46715-to-327c0d4.patch`), **not both**. All superseded v1 (`6d7db93`) patch files have been removed. See [`benchmarks/v2_regression_rectification.md`](./benchmarks/v2_regression_rectification.md) and [`docs/COMMUNITY_FEEDBACK.md`](./docs/COMMUNITY_FEEDBACK.md).
+> **Which patches to apply:** Use the current **v3 (`e5e44bf`)** patches in [`patches/`](./patches/) — either the 3-commit `git am` series (`0001-*.patch`, `0002-*.patch`, `0003-*.patch`) **or** the single combined diff (`combined-sm61-ee46715-to-e5e44bf.patch`), **not both**. All superseded `v1`/`v2` patch files have been removed. See [`benchmarks/v3_p40_moe_qsa_rectification.md`](./benchmarks/v3_p40_moe_qsa_rectification.md), [`benchmarks/v2_regression_rectification.md`](./benchmarks/v2_regression_rectification.md), and [`docs/COMMUNITY_FEEDBACK.md`](./docs/COMMUNITY_FEEDBACK.md).
 
 ---
 
@@ -21,23 +21,23 @@ All changes are confined strictly to `ggml/src/ggml-cuda/` (`9` files, `+1,444 /
 ## Headline Results (`Qwen3.5-9B-MTP` on GTX 1070 FE `8 GiB`)
 
 - **Baseline:** upstream `llama.cpp` `ee46715`
-- **Patched (current v2):** `ee46715` + [`patches/0001..0003`](./patches/) (`327c0d4`) — full Gate 1–3 dataset in [`benchmarks/v2_regression_rectification.md`](./benchmarks/v2_regression_rectification.md).
+- **Patched (current v3):** `ee46715` + [`patches/0001..0003`](./patches/) (`e5e44bf`) — full Gate 1–4 dataset in [`benchmarks/v3_p40_moe_qsa_rectification.md`](./benchmarks/v3_p40_moe_qsa_rectification.md).
 
-### 1. Isolated Kernel & Batched Throughput (`327c0d4`)
+### 1. Isolated Kernel & Batched Throughput (`v3 e5e44bf`)
 
-`llama-bench` (`-DGGML_CUDA_FORCE_MMQ=ON`, `q8_0/q8_0` KV; `UD-IQ3_XXS` `p=1..8` @ `d=16384` uses `r=5`, `-b 8 -ub 8`; all `-b 512 -ub 512` runs use `r=3`):
+`llama-bench` (`-DGGML_CUDA_FORCE_MMQ=ON`, `-b 512 -ub 512 -r 3 -fa 1 -ctk q8_0 -ctv q8_0`; matched `50..52 -> 70 °C` blocks on `UD-Q3_K_XL` and `UD-Q4_K_XL`) and `llama-batched-bench` (`nommq`, `16K`, `q8_0/q8_0` KV on `UD-Q3_K_XL` and `UD-IQ3_XXS`):
 
-| Workload | KV Cache | `UD-Q4_K_XL` | `UD-Q3_K_XL` | `UD-IQ3_XXS` |
+| Workload | KV Cache | `UD-Q4_K_XL` (`mmq`) | `UD-Q3_K_XL` (`mmq`) | `UD-IQ3_XXS` (`nommq 16K`) |
 |---|---|---:|---:|---:|
-| `tg=128` (`d=0`) | `q8_0/q8_0` | `26.60 -> 27.94` (**`+5.1%`**) | `29.22 -> 29.66` (**`+1.5%`**) | `27.48 -> 28.96` (**`+5.4%`**) |
-| `tg=64` (`d=16384`) | `q8_0/q8_0` | `23.10 -> 25.78` (**`+11.6%`**) | `25.00 -> 27.26` (**`+9.1%`**) | `23.60 -> 26.62` (**`+12.8%`**) |
-| `pp=1` (`d=16384`) | `q8_0/q8_0` | `22.80 -> 25.70` (**`+12.7%`**) | `24.78 -> 27.36` (**`+10.4%`**) | `23.44 -> 26.72` (**`+14.0%`**) |
-| `pp=2` (`d=16384`) | `q8_0/q8_0` | `32.50 -> 45.00` (**`+38.5%`**) | `33.15 -> 46.12` (**`+39.1%`**) | `32.24 -> 44.38` (**`+37.7%`**) |
-| `pp=3` (`d=16384`) | `q8_0/q8_0` | `53.55 -> 60.23` (**`+12.5%`**) | `54.45 -> 61.30` (**`+12.6%`**) | `52.19 -> 58.17` (**`+11.5%`**) |
-| `pp=8` (`d=16384`) | `q8_0/q8_0` | `79.45 -> 100.21` (**`+26.1%`**) | `80.34 -> 101.05` (**`+25.8%`**) | `78.96 -> 86.53` (**`+9.6%`**) |
-| `pp=512` (`d=0`) | `q8_0/q8_0` | `528.25 -> 531.57` (`+0.6%`) | `514.86 -> 512.71` (`-0.4%`) | `628.03 -> 620.67` (`-1.2%`* ) |
+| `tg=128` (`d=0`) | `q8_0/q8_0` | `26.62 -> 27.91` (**`+4.9%`**) | `29.17 -> 29.69` (**`+1.8%`**) | `27.48 -> 28.96` (`v2`, `+5.4%`) |
+| `tg=64` / `pl=1` (`d=16384`) | `q8_0/q8_0` | `23.05 -> 25.67` (**`+11.4%`**) | `24.95 -> 27.20` (**`+9.0%`**) | `23.82 -> 26.96` (**`+13.2%`**) |
+| `pp=1` (`d=16384`) | `q8_0/q8_0` | `22.80 -> 25.64` (**`+12.5%`**) | `24.69 -> 27.33` (**`+10.7%`**) | — |
+| `pp=2` / `pl=2` (`d=16384`) | `q8_0/q8_0` | `32.51 -> 44.90` (**`+38.1%`**) | `33.13 -> 45.91` (**`+38.6%`**) | `33.25 -> 45.46` (**`+36.7%`**) |
+| `pp=3` / `pl=3` (`d=16384`) | `q8_0/q8_0` | `53.57 -> 60.07` (**`+12.1%`**) | `54.47 -> 61.01` (**`+12.0%`**) | `51.10 -> 56.42` (**`+10.4%`**) |
+| `pp=8` / `pl=8` (`d=16384`) | `q8_0/q8_0` | `79.33 -> 100.06` (**`+26.1%`**) | `80.24 -> 101.37` (**`+26.3%`**) | `68.14 -> 75.45` (**`+10.7%`**) |
+| `pp=512` (`d=0` / `16K` `nommq`) | `q8_0/q8_0` | `535.07 -> 538.88` (`+0.7%`) | `513.44 -> 515.86` (`+0.5%`) | `479.18 -> 485.25` (`+1.3%`) |
 
-*\*In the unmatched `UD-IQ3_XXS d=0` run, `base` started at `42 °C` and `v2` started at `70 °C`; in thermally matched `llama-batched-bench` (`nommq`), `v2` beats `base` across all `npp = 2048..16384` (`+0.4%..+1.0%` `pp`, **`+0.70%..+37.81%`** `tg` for `UD-IQ3_XXS q8_0`, **`+2.18%..+33.88%`** for `q4_0` `16K`, and **`+3.76%..+37.96%`** for `UD-Q3_K_XL q8_0 16K` across `B = 1..8`).*
+*In thermally matched `llama-batched-bench` (`nommq`, `16K`, `q8_0/q8_0` KV), `v3` outperforms `base` across **all** `B = 1..8`: **`+2.88%..+37.24%`** `tg` (`+8.38%` at `B=1`) on `UD-Q3_K_XL` and **`+2.86%..+36.73%`** `tg` (`+13.20%` at `B=1`, `+0.64%..+1.27%` `pp`) on `UD-IQ3_XXS`.*
 
 ### 2. Historical `llama-server` (`draft-mtp`) Throughput vs. Request Latency (`6d7db93`, `r=1`, `cache_prompt: false`)
 
@@ -58,25 +58,27 @@ Selected single-request server timings from the initial Phase 4 (`6d7db93`) stud
 - **Greedy output divergence, sampling variance & perplexity scope:** On a short 6-chunk (`c=512`, `3,072` tokens) teacher-forced `llama-perplexity` check, `UD-Q4_K_XL` (`4.7172 -> 4.7172`) and `UD-IQ3_XXS` (`4.8221 -> 4.8221`) showed zero measured delta (`|Delta| = 0.000000`), and `test-backend-ops` passed all checks (`CUDA0`: `FLASH_ATTN_EXT` `4466/4466`, `SWIGLU` `36/36`, `GEGLU` `36/36`, `MUL_MAT` `2845/2845`). However, FP32 reduction reordering nudges borderline logits enough that all greedy `draft-mtp` text trajectories diverged (`DIFF!`), shifting downstream draft acceptance rates (`+-5..7` pp) and making several single-shot `short_temp07` (`n-max=2`: `0.933x..0.984x` `tg`) and `n-max=3` (`0.943x..0.993x` `tg`) runs slower than baseline.
 - **Configured `64K` window smoke test (`43.91 tok/s`):** One `llama-server` smoke check (`UD-Q4_K_XL` + CPU `mmproj-Qwen3.5-9B-MTP-F16.gguf` `--no-mmproj-offload` + `--ctx-size 65536 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2`) verified fit within `7,357 / 8,192 MiB` VRAM and generated **`43.91 tok/s`** (`60/68` draft accepted = `88.24%`) on a **short uncached prompt (`40` prompt + `96` generated tokens, `cache_n = 0`)** with a `64K` window configured — this is **not** sustained decode with `64K` context filled. Filled-context `llama-bench` decode was measured up to `d=16384` in Phase 4 (`25.64..27.02 tok/s`) and `d=32768` in Iteration 4 (`23.93..24.41 tok/s`).
 
+- **Multi-P40 / `GP102` `B = 1` Roofline expectation:** At single-stream `B = 1` decode, MoE and dense linear layers operate around `~2–4 FLOP/byte`—an order of magnitude below Pascal's compute-to-bandwidth ridge (`~34.6 FLOP/byte` on Tesla P40 `~12 TFLOPS / 347 GB/s`, `~25.4 FLOP/byte` on GTX 1070 `~6.5 TFLOPS / 256 GB/s`). In that memory-bound regime, **`v3` (`e5e44bf`) targets `~1.00x` bandwidth neutrality on `MMVQ` / `MMID` weights** (eliminating `v2`'s `Q3_K` register-occupancy drops and `IQ2_XS`/`Q3_K` `MUL_MAT_ID` fusion spills), while delivering major speedups whenever quantized long-context KV cache, sparse QSA (`n_kv_max > 0`), speculative `B >= 2` verification, or multi-stream batching (`B = 2..8`) are active.
+
 ---
 
-## What Changed (3 Focused Patches — v2 `327c0d4`)
+## What Changed (3 Focused Patches — v3 `e5e44bf`)
 
 ### Patch Files in `patches/` (Pick One Method)
 
-- **Method 1 — 3-commit series (`git am -3`, recommended):** Apply `patches/0001-*.patch`, `patches/0002-*.patch`, and `patches/0003-*.patch` in order (`1a73383`, `782d0dc`, `327c0d4`).
-- **Method 2 — Single combined diff (`git apply`):** Apply `patches/combined-sm61-ee46715-to-327c0d4.patch` (identical `9`-file `+1,444 / -6` diff).
-- **Important:** Apply **either** `0001..0003` **or** `combined-sm61-ee46715-to-327c0d4.patch` — **never both**. All superseded v1 (`6d7db93`) patches have been removed.
+- **Method 1 — 3-commit series (`git am -3`, recommended):** Apply `patches/0001-*.patch`, `patches/0002-*.patch`, and `patches/0003-*.patch` in order (`935c77e`, `2d14824`, `e5e44bf`).
+- **Method 2 — Single combined diff (`git apply`):** Apply `patches/combined-sm61-ee46715-to-e5e44bf.patch` (identical `9`-file `+1,476 / -10` diff).
+- **Important:** Apply **either** `0001..0003` **or** `combined-sm61-ee46715-to-e5e44bf.patch` — **never both**. All superseded `v1`/`v2` patches have been removed.
 
-1. **`patches/0001-cuda-sm_61-native-dp4a-GQA-FlashAttention-batch-1.8-.patch`** (`1a73383`)
+1. **`patches/0001-cuda-sm_61-native-dp4a-GQA-FlashAttention-batch-1.8-.patch`** (`935c77e`)
    - Adds `flash_attn_ext_dp4a_sm61` (`D in {128, 256}`, `B = 1..8`, `Q8_0`/`Q4_0`/`Q4_1` KV) with compressed `KV_smem` staging (`2,560..8,704 B`/block), pure `int8x4` `__dp4a` on `Q8_0` K, algebraic `-8 * Q_ds.y` zero-point folded `__dp4a` on `Q4_0` K, and FP32 register `P * V` accumulation (avoiding Pascal's `1:64` FP16 throughput penalty).
-   - **v2:** Adds `skip_masked_tiles` (`__syncthreads_and` all-`-INFINITY` 32-row tile skip when `n_kv_max > 0`, giving **`3.24x..17.78x`** on `16K` QSA sparse attention) + zero-extra-barrier pre-`V` `__syncthreads_and` skip; routes `B=5..8` (`n_kv_eff > 2048` on `D=128` / `Hkv<=2` / `GQA%8==0`) and `D=128 GQA%8==0` (`n_kv_eff <= 512 || > 2048`) to `flash_attn_tile` cleanly; fixes the `!gqa_opt_applies` per-head mask dispatch bug; falls back to stock `flash_attn_ext_vec` for `D=128 B=1` dense short KV (`<=512` or `Hkv<=2, <=1024`); and drops unnecessary `fattn-tile.cuh` / `flash_attn_ext_vec` body changes to keep `f16` KV and `bf16`/`f16` `vec` spill-free.
-2. **`patches/0002-cuda-sm_61-add-lop3-unpackers-enable-ncols-1-fusion-.patch`** (`782d0dc`)
-   - Adds compile-time verified `lop3.b32` bit-unpackers (`lop3-sm61.cuh`) plus **v2** `mul_pow2_sub1_ptx` (`shl.b32 + sub.u32` replacing `*63, *7, *255` `XMAD` chains) and `* 0x0081u` 16-bit nibble expansion; keeps `Q4_K`/`Q5_K`/`IQ3_XXS` `vecdotq` on stock `MMVQ` to preserve `REG:79`/`REG:96` occupancy (`6`/`5` blk/SM at `N=3`).
-   - Enables `ncols_dst == 1` RMSNorm/GLU kernel fusion on `sm_61` in `fusion.cu`.
+   - **v3:** Enables upstream sparse-mask compaction (`use_sparse = true`, extending `ggml_cuda_flash_attn_ext_compact_mask` cleanly from `ncols1 in {1, 8}` to `{1, 2, 4, 8}` via `compact_mask_kernel_t` when `ncols1 * n_kv_max <= n_kv / 2`), eliminating `v2`'s per-tile mask scan and 5th `__syncthreads` barrier on `kpool = 4` QSA workloads (**`4.19x..22.67x`** on `16K` QSA, **`1.41x..2.20x`** even with disjoint `B = 6` masks); routes dense `B=5..8` (`n_kv_eff > 2048` on `D=128` / `Hkv<=2` / `GQA%8==0`, and `8K B=6` `kpool=4` when `!use_sparse`) and `D=128 GQA%8==0` (`n_kv_eff <= 512 || > 2048`) to `flash_attn_tile` cleanly; fixes `!gqa_opt_applies` per-head mask dispatch; falls back to stock `flash_attn_ext_vec` for `D=128 B=1` dense short KV (`<=512` or `Hkv<=2, <=1024`); and leaves `fattn-tile.cuh` and `flash_attn_ext_vec` untouched (`0` new spills).
+2. **`patches/0002-cuda-sm_61-add-lop3-unpackers-enable-dense-ncols-1-f.patch`** (`2d14824`)
+   - Adds compile-time verified `lop3.b32` bit-unpackers (`lop3-sm61.cuh`) plus `mul_pow2_sub1_ptx` (`shl.b32 + sub.u32` replacing `*63, *7, *255` `XMAD` chains) and `* 0x0081u` 16-bit nibble expansion. **v3** preserves exact upstream `MMVQ` register counts across `Q3_K`, `Q4_K`, `Q6_K`, `IQ3_XXS`, and `IQ3_S` (using only single-op `lop3_and_or` in `vec_dot_q5_K_q8_1_impl_vmmq`, eliminating `Q3_K` `N=1` `REG:82 -> 92` and `Q6_K`/`IQ3_S` occupancy cliffs).
+   - Restricts `sm_61` fusion in `fusion.cu` strictly to `GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A && tensor->op == GGML_OP_MUL_MAT` (`ncols_dst == 1` dense), eliminating all `GGML_OP_MUL_MAT_ID` `STACK:16` MoE fusion spills (`IQ2_XS`, `Q3_K`, `IQ3_*`, `IQ2_*`, `IQ1_M`, `TQ2_0`).
    - Adds register-streamed `mul_mat_q_few_dp4a` (`__launch_bounds__(128, 4)`, `0 B` weight/activation smem, guarded with `GGML_CUDA_CC_IS_NVIDIA`) dispatched at `min_ncols = 7` for `Q3_K, Q4_K, Q5_K` and `8` for `Q8_0, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS` (keeping `210 B` 2B-aligned `Q6_K` on `MMVQ`).
-3. **`patches/0003-cuda-sm_61-use-lop3-unpackers-and-by1-register-prefe.patch`** (`327c0d4`)
-   - Extends `lop3-sm61.cuh` unpackers into `mmq-load-tiles.cuh` and adds `__CUDA_ARCH__ == 610` `by1` activation register prefetch (`use_y1_prefetch`) in `mmq.cuh`, **v2-gated** with `!fallback && J >= 24` so all `16` `fallback=true` stack spills vanish and sparse `J=8,16` MoE `MUL_MAT_ID` retains `4` blocks/SM while keeping full `J=64` prefill gains.
+3. **`patches/0003-cuda-sm_61-use-lop3-unpackers-and-by1-register-prefe.patch`** (`e5e44bf`)
+   - Extends `lop3-sm61.cuh` unpackers into `mmq-load-tiles.cuh` and adds `__CUDA_ARCH__ == 610` `by1` activation register prefetch (`use_y1_prefetch`) in `mmq.cuh`, gated with `!fallback && J >= 24` so all `16` `fallback=true` stack spills vanish and sparse `J=8,16` MoE `MUL_MAT_ID` retains `4` blocks/SM while keeping full `J=64` prefill gains.
 
 ### Key Negative Findings (Preserved in [`docs/TECHNICAL_DOSSIER.md`](./docs/TECHNICAL_DOSSIER.md))
 
@@ -109,7 +111,7 @@ git -C /path/to/worktree am -3 /path/to/llama-cpp-sm61-optimizations/patches/000
                               /path/to/llama-cpp-sm61-optimizations/patches/0002-*.patch \
                               /path/to/llama-cpp-sm61-optimizations/patches/0003-*.patch
 # OR the equivalent single combined patch (do NOT apply both):
-# git -C /path/to/worktree apply /path/to/llama-cpp-sm61-optimizations/patches/combined-sm61-ee46715-to-327c0d4.patch
+# git -C /path/to/worktree apply /path/to/llama-cpp-sm61-optimizations/patches/combined-sm61-ee46715-to-e5e44bf.patch
 
 # 2. Build Release for sm_61 with MMQ enabled (add -DGGML_VULKAN=ON etc. if co-serving)
 cmake -S /path/to/worktree -B /path/to/worktree/build-sm61 -G Ninja \

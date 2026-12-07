@@ -1,35 +1,26 @@
-From 1a733835320df6acf9ddfa1b3947b6e021da5a12 Mon Sep 17 00:00:00 2001
+From 935c77eac33d546750b299711726b191b65195ff Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
-Date: Sat, 5 Dec 2026 21:41:26 -0500
-Subject: [PATCH 1/3] cuda(sm_61): native dp4a GQA FlashAttention (batch 1..8)
- and occupancy spill fix
+Date: Sun, 6 Dec 2026 18:26:01 -0500
+Subject: [PATCH 1/3] cuda(sm_61): native dp4a GQA FlashAttention (batch 1..8),
+ sparse QSA compaction, and spill fix
 
-v2 refinements:
-- fattn-dp4a-sm61.cuh: Add compile-time skip_masked_tiles (__syncthreads_and
-  fast-skip before loading K when op_params[4] n_kv_max > 0, accelerating
-  QSA/sparse-mask 16K workloads 3.2x-17.8x) plus zero-extra-barrier pre-V
-  __syncthreads_and tile skip on all masked calls, preserving STACK:0 LOCAL:0.
-- fattn.cu / fattn-vec.cuh: Route B=5..8 and D=128 GQA%8==0 past n_kv_eff>2048
-  (and B<=4 D=128 GQA%8==0 at n_kv_eff<=512) to flash_attn_tile so two-tile
-  <D,4,4> never runs a redundant KV pass over cols_per_block=32; enforce
-  per-head mask/bias/alignment gqa_opt_applies check before GQA launch; fall
-  back to stock flash_attn_ext_vec on D=128 B=1 short dense KV (<=512, or
-  <=1024 when Hkv<=2).
-- Revert unnecessary internal fattn-tile.cuh and flash_attn_ext_vec body
-  changes, eliminating 3 new f16/bf16 stack spills and F16-KV occupancy loss.
+v3 refinements:
+- fattn-dp4a-sm61.cuh / fattn.cu: Enable sparse-mask compaction (use_sparse = true via ggml_cuda_flash_attn_ext_compact_mask extended to ncols1={1,2,4,8} when ncols1 * n_kv_max <= n_kv / 2), eliminating scattered kpool=4 QSA tile-scan and 5th-barrier overhead across B=1..8 with STACK:0 LOCAL:0.
+- fattn.cu / fattn-vec.cuh: Route dense B=5..8 and D=128 GQA%8==0 past n_kv_eff>2048 (and B<=4 D=128 GQA%8==0 at n_kv_eff<=512) to flash_attn_tile so two-tile <D,4,4> never runs a redundant KV pass over cols_per_block=32; enforce per-head mask/bias/alignment gqa_opt_applies check; fall back to stock flash_attn_ext_vec on D=128 B=1 short dense KV (<=512, or <=1024 when Hkv<=2).
+- Keep upstream fattn-tile.cuh and flash_attn_ext_vec body untouched, avoiding F16-KV occupancy loss and f16/bf16 stack spills.
 ---
- ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh | 398 +++++++++++++++++++++++++
+ ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh | 415 +++++++++++++++++++++++++
  ggml/src/ggml-cuda/fattn-vec.cuh       |  59 ++++
- ggml/src/ggml-cuda/fattn.cu            |  30 +-
- 3 files changed, 486 insertions(+), 1 deletion(-)
+ ggml/src/ggml-cuda/fattn.cu            |  64 +++-
+ 3 files changed, 533 insertions(+), 5 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
 
 diff --git a/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh b/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
 new file mode 100644
-index 0000000..db69bd7
+index 0000000..1ac2562
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,415 @@
 +#pragma once
 +
 +#include "common.cuh"
@@ -48,14 +39,15 @@ index 0000000..db69bd7
 +    }
 +}
 +
-+template <int row_bytes, int stride_smem, int nthreads>
++template <int row_bytes, int stride_smem, int nthreads, bool use_sparse = false>
 +static __device__ __forceinline__ void ggml_cuda_fattn_dp4a_load_rows_to_smem(
 +        const char * GGML_CUDA_RESTRICT src,
 +        const int64_t s_row,
 +        char * GGML_CUDA_RESTRICT dst_smem,
 +        const int k_sup,
 +        const int tid,
-+        const bool aligned8) {
++        const bool aligned8,
++        const int32_t * GGML_CUDA_RESTRICT tile_rows = nullptr) {
 +    static_assert(row_bytes % 8 == 0, "row_bytes must be a multiple of 8");
 +    static_assert(stride_smem % 16 == 0, "stride_smem must be 16-byte aligned");
 +
@@ -65,8 +57,9 @@ index 0000000..db69bd7
 +        for (int idx = tid; idx < total8; idx += nthreads) {
 +            const int r  = idx / chunks8;
 +            const int c8 = idx % chunks8;
++            const int64_t r_src = use_sparse ? int64_t(tile_rows[r]) : int64_t(r);
 +            ((int2 *) (dst_smem + r * stride_smem))[c8] =
-+                ((const int2 *) (src + int64_t(r) * s_row))[c8];
++                ((const int2 *) (src + r_src * s_row))[c8];
 +        }
 +    } else {
 +        constexpr int chunks2 = row_bytes / 2;
@@ -74,13 +67,14 @@ index 0000000..db69bd7
 +        for (int idx = tid; idx < total2; idx += nthreads) {
 +            const int r  = idx / chunks2;
 +            const int c2 = idx % chunks2;
++            const int64_t r_src = use_sparse ? int64_t(tile_rows[r]) : int64_t(r);
 +            ((uint16_t *) (dst_smem + r * stride_smem))[c2] =
-+                ((const uint16_t *) (src + int64_t(r) * s_row))[c2];
++                ((const uint16_t *) (src + r_src * s_row))[c2];
 +        }
 +    }
 +}
 +
-+template <int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool skip_masked_tiles>
++template <int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool use_sparse>
 +__launch_bounds__(128, 2)
 +static __global__ void flash_attn_ext_dp4a_sm61(
 +        const float2 * Q_ptr,
@@ -207,32 +201,33 @@ index 0000000..db69bd7
 +    }
 +    __syncthreads();
 +
-+    const int k_VKQ_max = KV_max ? KV_max[sequence * gridDim.x + blockIdx.x] : ne11;
++    // For sparse attention, ne11 holds the compacted index list capacity per query tile, not KV cache length.
++    const int64_t sparse_list = use_sparse ? int64_t(sequence % ne33) * gridDim.x + blockIdx.x : 0;
++    const int32_t * GGML_CUDA_RESTRICT sparse_rows = use_sparse ? KV_max + sparse_list * ne11 : nullptr;
++    const int k_VKQ_max = use_sparse
++        ? KV_max[int64_t(gridDim.x) * ne33 * ne11 + sparse_list]
++        : (KV_max ? KV_max[sequence * gridDim.x + blockIdx.x] : ne11);
 +    const bool k_aligned8 = (((uintptr_t) K_c | (uintptr_t) s11) & 7ULL) == 0;
 +    const bool v_aligned8 = (((uintptr_t) V_c | (uintptr_t) s21) & 7ULL) == 0;
 +    const bool same_kv    = (type_K == type_V) && (K_c == V_c) && (s11 == s21);
 +
-+    const char * K_tile = K_c + int64_t(blockIdx.y) * nbatch_fa * s11;
-+    const char * V_tile = V_c + int64_t(blockIdx.y) * nbatch_fa * s21;
-+    const int64_t k_step_bytes = int64_t(gridDim.y) * nbatch_fa * s11;
-+    const int64_t v_step_bytes = int64_t(gridDim.y) * nbatch_fa * s21;
++    const char * K_tile = use_sparse ? K_c : (K_c + int64_t(blockIdx.y) * nbatch_fa * s11);
++    const char * V_tile = use_sparse ? V_c : (V_c + int64_t(blockIdx.y) * nbatch_fa * s21);
++    const int64_t k_step_bytes = use_sparse ? 0 : int64_t(gridDim.y) * nbatch_fa * s11;
++    const int64_t v_step_bytes = use_sparse ? 0 : int64_t(gridDim.y) * nbatch_fa * s21;
 +
 +    float2 dummy_Q_reg[1];
 +
 +    auto process_tile = [&](const int k_VKQ_0, const int k_sup, const bool full_tile) {
-+        const bool lane_active = q_valid && (full_tile || int(threadIdx.x) < k_sup);
-+        const float mask_lane = (maskh && lane_active)
-+            ? slope * __half2float(maskh[int64_t(col_Q_0 + j_warp) * s31 + k_VKQ_0 + threadIdx.x])
-+            : 0.0f;
++        const bool in_bounds = full_tile || int(threadIdx.x) < k_sup;
++        const int32_t * tile_rows = use_sparse ? (sparse_rows + k_VKQ_0) : nullptr;
++        const int kv_col = use_sparse ? (in_bounds ? tile_rows[threadIdx.x] : -1) : (k_VKQ_0 + int(threadIdx.x));
++        const bool lane_active = q_valid && in_bounds && (!use_sparse || kv_col >= 0);
++        const float mask_lane = !has_mask ? 0.0f :
++            (lane_active ? slope * __half2float(maskh[int64_t(col_Q_0 + j_warp) * s31 + kv_col]) : -INFINITY);
 +
-+        if constexpr (skip_masked_tiles) {
-+            if (has_mask && __syncthreads_and(!lane_active || mask_lane == -INFINITY)) {
-+                return;
-+            }
-+        }
-+
-+        ggml_cuda_fattn_dp4a_load_rows_to_smem<K_row_bytes, K_stride_smem, nthreads>(
-+            K_tile, s11, KV_smem, k_sup, tid, k_aligned8);
++        ggml_cuda_fattn_dp4a_load_rows_to_smem<K_row_bytes, K_stride_smem, nthreads, use_sparse>(
++            K_tile, s11, KV_smem, k_sup, tid, k_aligned8, tile_rows);
 +        __syncthreads();
 +
 +        float kq_lane[cpw];
@@ -306,8 +301,8 @@ index 0000000..db69bd7
 +            if (!has_mask) {
 +                __syncthreads();
 +            }
-+            ggml_cuda_fattn_dp4a_load_rows_to_smem<V_row_bytes, V_stride_smem, nthreads>(
-+                V_tile, s21, KV_smem, k_sup, tid, v_aligned8);
++            ggml_cuda_fattn_dp4a_load_rows_to_smem<V_row_bytes, V_stride_smem, nthreads, use_sparse>(
++                V_tile, s21, KV_smem, k_sup, tid, v_aligned8, tile_rows);
 +            __syncthreads();
 +        }
 +
@@ -417,16 +412,29 @@ index 0000000..db69bd7
 +static void ggml_cuda_flash_attn_ext_dp4a_sm61_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float logit_softcap) {
 +    const int nwarps = 4;
 +    constexpr size_t nbytes_shared = 0;
-+    const bool skip_masked_tiles = ggml_get_op_params_i32(dst, 4) > 0;
++
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * mask = dst->src[3];
++    const int32_t n_kv_max_query = ggml_get_op_params_i32(dst, 4);
++    const int64_t n_kv = K->ne[1];
++    float max_bias = 0.0f;
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++
++    const bool use_sparse = logit_softcap == 0.0f && mask &&
++        mask->ne[0] == n_kv && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
++        !dst->src[5] && max_bias == 0.0f && n_kv_max_query > 0 &&
++        int64_t(ncols1) * n_kv_max_query <= n_kv / 2;
++
 +    fattn_kernel_t fattn_kernel = nullptr;
 +    if (logit_softcap == 0.0f) {
-+        fattn_kernel = skip_masked_tiles
++        fattn_kernel = use_sparse
 +            ? flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, false, true>
 +            : flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, false, false>;
 +    } else {
 +        fattn_kernel = flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, true, false>;
 +    }
-+    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, WARP_SIZE, false, false, false, false);
++    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, WARP_SIZE, false, false, false, use_sparse);
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
 index 0ea46cc..261b7bb 100644
@@ -505,16 +513,55 @@ index 0ea46cc..261b7bb 100644
          constexpr int cols_per_block = 1;
          if (logit_softcap == 0.0f) {
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index f19ed62..a5e9444 100644
+index f19ed62..18c9c45 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -875,7 +875,35 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -117,10 +117,29 @@ void ggml_cuda_flash_attn_ext_compact_mask(
+     const dim3 block_dim(256, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
+     // the last group of queries is partial only if ncols1 does not divide n_queries
+-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+-    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
+-                        n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
+-                                             flash_attn_mask_to_sparse_indices<8, false>;
++    GGML_ASSERT(ncols1 == 1 || ncols1 == 2 || ncols1 == 4 || ncols1 == 8);
++    const bool oob = n_queries % ncols1 != 0;
++    using compact_mask_kernel_t = decltype(&flash_attn_mask_to_sparse_indices<1, false>);
++    compact_mask_kernel_t kernel = nullptr;
++    switch (ncols1) {
++        case 1:
++            kernel = flash_attn_mask_to_sparse_indices<1, false>;
++            break;
++        case 2:
++            kernel = oob ? flash_attn_mask_to_sparse_indices<2, true>
++                         : flash_attn_mask_to_sparse_indices<2, false>;
++            break;
++        case 4:
++            kernel = oob ? flash_attn_mask_to_sparse_indices<4, true>
++                         : flash_attn_mask_to_sparse_indices<4, false>;
++            break;
++        case 8:
++            kernel = oob ? flash_attn_mask_to_sparse_indices<8, true>
++                         : flash_attn_mask_to_sparse_indices<8, false>;
++            break;
++        default:
++            GGML_ABORT("unsupported ncols1 for sparse mask compaction");
++    }
+     ggml_cuda_kernel_launch(kernel, launch_params,
+         (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
+     CUDA_CHECK(cudaGetLastError());
+@@ -875,7 +894,42 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                  }
              }
          } else {
 -            if (Q->ne[1] <= 2) {
 +            const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
-+            const int64_t n_kv_eff = n_kv_max > 0 ? std::min<int64_t>(n_kv, n_kv_max) : n_kv;
++            float logit_softcap = 0.0f;
++            memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
++            const bool sparse_4col_applies = logit_softcap == 0.0f && mask &&
++                mask->ne[0] == n_kv && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
++                !dst->src[5] && max_bias == 0.0f && n_kv_max > 0 &&
++                4 * int64_t(n_kv_max) <= n_kv / 2;
 +            const bool dp4a_sm61_supported = cc == GGML_CUDA_CC_DP4A &&
 +                (Q->ne[0] == 128 || Q->ne[0] == 256) &&
 +                (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1) &&
@@ -529,12 +576,14 @@ index f19ed62..a5e9444 100644
 +                    if (gqa_opt_applies || gqa1_eligible) {
 +                        if (Q->ne[1] <= 4) {
 +                            // When GQA % 8 == 0 and D == 128, flash_attn_tile uses ncols2 = 8 (vs 4 in dp4a_sm61),
-+                            // winning at very short KV (n_kv_eff <= 512) and long KV caches (n_kv_eff > 2048).
-+                            dp4a_sm61_prefer_vec = !(Q->ne[0] == 128 && (gqa_ratio % 8 == 0) && (n_kv_eff <= 512 || n_kv_eff > 2048));
++                            // winning at very short dense KV (n_kv <= 512) and long dense KV caches (n_kv > 2048).
++                            // When sparse compaction applies, dp4a_sm61 handles compact index lists directly.
++                            dp4a_sm61_prefer_vec = sparse_4col_applies ||
++                                !(Q->ne[0] == 128 && (gqa_ratio % 8 == 0) && (n_kv <= 512 || n_kv > 2048));
 +                        } else {
 +                            // B = 5..8 launches 2 tiles of <D, 4, 4> vs 1 tile of cols_per_block = 32 in flash_attn_tile.
-+                            // Route D == 128 (and GQA >= 8 / low-Hkv D == 256) to tile_kernel past the 2K crossover.
-+                            const bool long_tail_tile_wins = n_kv_eff > 2048 &&
++                            // Route dense D == 128 (and GQA >= 8 / low-Hkv D == 256) to tile_kernel past the 2K crossover.
++                            const bool long_tail_tile_wins = !sparse_4col_applies && n_kv > 2048 &&
 +                                (Q->ne[0] == 128 || K->ne[2] <= 2 || gqa_ratio % 8 == 0);
 +                            dp4a_sm61_prefer_vec = !long_tail_tile_wins;
 +                        }
