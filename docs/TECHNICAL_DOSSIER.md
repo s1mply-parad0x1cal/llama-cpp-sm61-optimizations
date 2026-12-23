@@ -2,7 +2,7 @@
 
 - **Hardware Target:** NVIDIA GeForce GTX 1070 Founders Edition (`GP104`, Compute Capability `6.1` / `sm_61`, `8,107 MiB` usable / `8,192 MiB` GDDR5 @ `256 GB/s`, `65,536` 32-bit registers/SM, `96 KB` shared memory/SM, `48 KB`/block static shared cap, `4` warp schedulers/SM, native `__dp4a` / `IDP4A` and `lop3.b32` / `LOP3.LUT`, `1:64` FP16 throughput, no Tensor Cores, no `cp.async`)
 - **Toolchain & Evidence Basis:** Linux CUDA Toolkit `12.9` (`nvcc`, Driver `580.196.07` where `nvprof --metrics` errors `4212:27`, so kernel evidence relies on `nsys`, `cuobjdump -res-usage`, `cuobjdump -sass`, `ptxas`, `test-backend-ops`, `llama-perplexity`, `llama-bench`, and `llama-server`)
-- **Codebase Base & Stack:** Upstream `llama.cpp` commit `ee46715` (`b12927`) -> current **v3** commits `935c77e`, `2d14824`, `e5e44bf` (`9` files under `ggml/src/ggml-cuda/`, `+1,476 / -10` lines; exported as [`0001..0003`](../patches/) and equivalent [`combined-sm61-ee46715-to-e5e44bf.patch`](../patches/combined-sm61-ee46715-to-e5e44bf.patch))
+- **Codebase Base & Stack:** Upstream `llama.cpp` commit `868803eb` (`2026-12-23`, `+716` commits after initial `ee46715` / `b12927`) -> current **v4** commits `3ae778a`, `7e4eacd`, `dee7127` (`10` files under `ggml/src/ggml-cuda/`, `+1,475 / -9` lines; exported as [`0001..0003`](../patches/) and equivalent [`combined-sm61-868803eb-to-dee7127.patch`](../patches/combined-sm61-868803eb-to-dee7127.patch))
 - **Primary Evaluation Models (`Qwen3.5-9B-MTP` hybrid Gated-DeltaNet + 8 gated-attention layers, `D = 256`, `gqa_ratio = 4`):**
   - `Qwen3.5-9B-MTP-UD-Q4_K_XL.gguf` (`5.70 GiB` reported by `llama-bench`, `5.8 GiB` on disk) + `mmproj-Qwen3.5-9B-MTP-F16.gguf` (`876 MiB` CPU-offloaded `--no-mmproj-offload`)
   - `Qwen3.5-9B-MTP-UD-Q3_K_XL.gguf` (`4.87 GiB`)
@@ -28,12 +28,12 @@
 
 ---
 
-## 2. Current Commit Stack & Kernel Changes (`ee46715..e5e44bf`)
+## 2. Current Commit Stack & Kernel Changes (`868803eb..dee7127`)
 
-All changes live cleanly in `ggml/src/ggml-cuda/` across 3 atomic commits exported in `../patches/` (`0001..0003`, or single-diff equivalent `combined-sm61-ee46715-to-e5e44bf.patch` — apply one method only):
+All changes live cleanly in `ggml/src/ggml-cuda/` across 3 atomic commits exported in `../patches/` (`0001..0003`, or single-diff equivalent `combined-sm61-868803eb-to-dee7127.patch` — apply one method only):
 
-### Patch `0001` (`935c77e`): Native `dp4a` GQA FlashAttention (`B = 1..8`), Sparse QSA Compaction & Spill Fix
-Files: `ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh` (`+415`), `fattn-vec.cuh` (`+59`), `fattn.cu` (`+59/-5`)
+### Patch `0001` (`3ae778a`): Native `dp4a` GQA FlashAttention (`B = 1..8`), Sparse QSA Compaction & Spill Fix
+Files: `ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh` (`+419`), `fattn-vec.cuh` (`+59`), `fattn.cu` (`+72/-6`)
 - Added `flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, use_logit_softcap, use_sparse>` (`__launch_bounds__(128, 2)`, `D in {128, 256}`, `type_K, type_V in {Q8_0, Q4_0, Q4_1}`).
 - **Query quantization once into registers:** Uses `KV_smem` at kernel entry via `quantize_q8_1_to_shared<float2, WARP_SIZE>` and holds `Q_i32[cpw][...]` + `Q_ds[cpw][...]` permanently in registers.
 - **Compressed shared-memory staging (`2,560..8,704 B`/block) & Sparse QSA Mask Compaction (`v3`):** Stages `nbatch_fa = 32` raw quantized `K` rows (then reuses `KV_smem` for `V` if `!same_kv`) with zero FP16 KV dequantization buffer (`need_f16_K = false`, `need_f16_V = false` on supported paths). In **`v3`**, replaced `v2`'s per-tile `skip_masked_tiles` (`__syncthreads_and` before `K` + serialized `maskh`) with upstream sparse-mask compaction (`use_sparse = true`, extending `ggml_cuda_flash_attn_ext_compact_mask` cleanly from `ncols1 in {1, 8}` to `{1, 2, 4, 8}` via `compact_mask_kernel_t` when `int64_t(ncols1) * n_kv_max <= n_kv / 2`), computing only the `~2,048` selected `kpool = 4` / `kpool = 1` rows (`4.19x..22.67x` on `16K` QSA, `1.41x..2.20x` on disjoint `B = 6` masks).
@@ -41,22 +41,22 @@ Files: `ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh` (`+415`), `fattn-vec.cuh` (`+59`
   - `Q8_0` (`vec_dot_fattn_vec_KQ_q8_0`): pure `int8x4` `__dp4a` directly on `K_q8_0` and `Q_i32` (`vec_dot_q8_0_q8_1_impl<float, 1>`).
   - `Q4_0` (`vec_dot_fattn_vec_KQ_q4_0`): in-register nibble shift/mask (`(v >> shift) & 0x0F0F0F0F`) followed by `__dp4a`, folding the `-8` unsigned nibble zero point algebraically once per block via `d_K * (sumi * Q_ds.x - (8 / QI8_1) * Q_ds.y)`.
 - **V (`P * V`) accumulation:** Because softmax weights `p = expf(...)` are scalar FP32 probabilities and `V` is contiguous along `D`, `V` is unpacked 4 elements at a time in registers (`dequantize_V<type_V, float, 4>`) and accumulated in FP32 `VKQ` registers (avoiding `sm_61`'s `1:64` FP16 throughput).
-- **Dispatch (`fattn.cu` & `fattn-vec.cuh`, `v3`-guarded):** Extends `BEST_FATTN_KERNEL_VEC` dispatch on `cc == GGML_CUDA_CC_DP4A` up to `Q->ne[1] <= 8` (`B = 1..8`) when `D in {128, 256}` and `K/V in {Q8_0, Q4_0, Q4_1}`, selecting `(ncols1, ncols2)` across `(1,4), (2,4), (4,4), (2,2), (4,2), (4,1)`, while routing dense `!use_sparse` `B = 5..8` (`n_kv_eff > 2048` on `D = 128`, `Hkv <= 2`, or `GQA % 8 == 0`) and `D = 128, GQA % 8 == 0` (`B <= 4`, `n_kv_eff <= 512 || > 2048`) to `BEST_FATTN_KERNEL_TILE` (`cols_per_block = 32`, 1 KV pass), enforcing `kv_mask_aligned` on `gqa_ratio == 1`, falling back to stock `flash_attn_ext_vec` for dense `D = 128, B = 1` short KV (`<= 512`, or `<= 1024` for `Hkv <= 2`), and leaving `fattn-tile.cuh` and internal `flash_attn_ext_vec` untouched (`0` new `fattn-vec` spills).
+- **Dispatch (`fattn.cu` & `fattn-vec.cuh`, `v4` `#31234`-guarded):** Extends `BEST_FATTN_KERNEL_VEC` dispatch on `cc == GGML_CUDA_CC_DP4A` up to `Q->ne[1] <= 8` (`B = 1..8`) when `D in {128, 256}` and `K/V in {Q8_0, Q4_0, Q4_1}`. On `868803eb` (`#31234` native quantized `Q4_0`/`Q8_0` `flash_attn_tile`), keeps `B = 1..2`, all sparse QSA `B = 1..8` (`sparse_4col_applies`), `!tile_quant` (`Q4_1`/mixed KV), and `D = 256` `B = 3..4` (`GQA <= 4` or short KV) on `flash_attn_ext_dp4a_sm61`, while routing dense `D = 128` `B >= 3` and `D = 256` long-KV `B >= 5` to `BEST_FATTN_KERNEL_TILE`.
 - **Verified Effect (`v1 nsys B=4, d=4096` across `8,216` matched FA instances):**
   - `dequantize_block_q8_0_f16` (`16,432` calls, `920.34 ms`): **eliminated (`0` calls)**; total FA GPU time cut nearly in half (`1,899.73 -> 951.24 ms`, **`1.997x`**).
 
-### Patch `0002` (`2d14824`): `lop3.b32` Bit-Unpackers, Dense `ncols = 1` Fusion, and `mul_mat_q_few_dp4a`
-Files: `ggml/src/ggml-cuda/lop3-sm61.cuh` (`+215`), `vecdotq.cuh` (`+8`), `fusion.cu` (`+3/-2`), `mmq-few.cu` (`+661/-2`)
-- **`lop3-sm61.cuh` & `vecdotq.cuh`:** Compile-time `eval_lop3` (`static_assert`-checked PTX `lop3.b32` truth tables), `lop3_and_or`, `lop3_select`, PTX `mul_pow2_sub1_ptx` (`shl.b32 + sub.u32` replacing `* 63u`, `* 7u`, `* 255u` `XMAD` chains) and 16-bit `* 0x0081u`. **`v3`** retains `lop3-sm61.cuh` inside `mmq-few.cu` and `mmq-load-tiles.cuh`, uses only single-op `lop3_and_or` in `vec_dot_q5_K_q8_1_impl_vmmq` (`41 -> 40`, `76 -> 72`, `87 -> 85`, MoE `64 -> 60` regs), and preserves exact upstream `MMVQ` register counts on `Q3_K`, `Q4_K`, `Q6_K`, `IQ3_XXS`, and `IQ3_S` (`Q3_K MMID N=1` `0.918x -> 0.997x`).
-- **`fusion.cu` (`line 165`):** Restricted `sm_61` fusion strictly to `!(cc < GGML_CUDA_CC_VOLTA && (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc != GGML_CUDA_CC_DP4A || tensor->op != GGML_OP_MUL_MAT))` — enabling `ncols_dst == 1` dense RMSNorm/GLU fusion on Pascal while keeping `GGML_OP_MUL_MAT_ID` unfused so `mul_mat_vec_q_moe<*, 2, true>` never hits `STACK: 16` spills (`IQ2_XS`, `Q3_K`, `IQ3_*`, `IQ2_*`, `IQ1_M`, `TQ2_0`).
-- **`mmq-few.cu` (`GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A`):** Added `mul_mat_q_few_dp4a<type, max_ncols>` (`max_ncols in {4, 8}`, `__launch_bounds__(128, 4)`, `0 B` static shared weight/activation tiling) dispatched via `ggml_cuda_mmq_few_min_ncols`:
+### Patch `0002` (`7e4eacd`): `lop3.b32` Bit-Unpackers, Dense `ncols = 1` Fusion, and `mul_mat_q_few_dp4a`
+Files: `ggml/src/ggml-cuda/lop3-sm61.cuh` (`+197`), `vecdotq.cuh` (`+8`), `fusion.cu` (`+3/-2`), `mmq-few.cu` (`+659`)
+- **`lop3-sm61.cuh` & `vecdotq.cuh`:** Compile-time `eval_lop3` (`static_assert`-checked PTX `lop3.b32` truth tables), `lop3_and_or`, `lop3_select`, PTX `mul_pow2_sub1_ptx` (`shl.b32 + sub.u32` replacing `* 63u`, `* 7u`, `* 255u` `XMAD` chains) and 16-bit `* 0x0081u`. Uses only single-op `lop3_and_or` in `vec_dot_q5_K_q8_1_impl_vmmq` (`45 -> 40`, `76 -> 72`, `87 -> 85`, MoE `64 -> 60` regs on `868803eb`), preserving exact upstream `MMVQ` register counts on `Q3_K`, `Q4_K`, `Q6_K`, `IQ3_XXS`, and `IQ3_S`.
+- **`fusion.cu` (`line 171`):** Restricted `sm_61` fusion strictly to `GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A && tensor->op == GGML_OP_MUL_MAT && src0->type != GGML_TYPE_Q3_K` — enabling `ncols_dst == 1` dense RMSNorm/GLU fusion on `Q4_K`/`Q5_K`/`Q6_K`/`IQ*` (`+6.16%` `tg128` on `Qwen3-8B-Q4_K_M`) while keeping `GGML_OP_MUL_MAT_ID` unfused (`0` `STACK:16` MoE spills) and keeping `Q3_K` unfused at `REG:82` (`11` blk/SM vs fused `REG:86/92` `10` blk/SM).
+- **`mmq-few.cu` (`GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A && dst->type == GGML_TYPE_F32`):** Added `mul_mat_q_few_dp4a<type, max_ncols>` (`max_ncols in {4, 8}`, `__launch_bounds__(128, 4)`, `0 B` static shared weight/activation tiling) dispatched via `ggml_cuda_mmq_few_min_ncols`:
   - `min_ncols = 7`: `Q3_K, Q4_K, Q5_K` (`ne00 >= 4 * QK_K`; `210 B` 2B-aligned `Q6_K` stays on `MMVQ`)
   - `min_ncols = 8`: `Q8_0, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS` (`ne00 >= 4 * QK_K`)
 
-### Patch `0003` (`e5e44bf`): MMQ `lop3.b32` Tile Unpackers & `by1` Register Prefetch
-Files: `ggml/src/ggml-cuda/mmq-load-tiles.cuh` (`+20`), `mmq.cuh` (`+36/-1`)
-- Added `lop3-sm61.cuh` helpers in `mmq-load-tiles.cuh` (`unpack_scales_q3_K`, `IQ3_XXS`, `IQ3_S`).
-- Added `__CUDA_ARCH__ == 610` register prefetch (`use_y1_prefetch`) in `mmq.cuh` (`!fallback && J >= 24 && type != GGML_TYPE_Q2_K && type != GGML_TYPE_IQ4_XS`), preloading `by1` into `y1_reg` before `vec_dot(tile_x, tile_y, sum, 0)` while eliminating all `16` `fallback=true` `STACK` spills and protecting `J = 8, 16` MoE `MUL_MAT_ID` occupancy (`4` blocks/SM).
+### Patch `0003` (`dee7127`): MMQ `lop3.b32` Tile Unpackers & `#35431`-Guarded `by1` Register Prefetch
+Files: `ggml/src/ggml-cuda/quantize-unpack.cuh` (`+7`), `mmq-load-tiles.cuh` (`+14`), `mmq.cuh` (`+37/-1`)
+- Added `lop3-sm61.cuh` helpers in `quantize-unpack.cuh` (`unpack_scales_q3_K`) and `#35431` unified-MMA-layout `mmq-load-tiles.cuh` (`IQ3_XXS`, `IQ3_S`).
+- Gated `__CUDA_ARCH__ == 610` register prefetch (`use_y1_prefetch`) in `mmq.cuh` strictly to `4`-block/SM unified-MMA-layout kernels (`!fallback && ((type == GGML_TYPE_Q6_K && J >= 40) || ((type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_TQ1_0) && J >= 64))`), preserving `#35431`'s new `80`-register `6`-block/SM occupancy on `Q4_K`/`Q3_K`/`Q5_K` `J = 64` prefill.
 
 ---
 
@@ -153,7 +153,16 @@ Across `v2` (`1a73383`, `782d0dc`, `327c0d4`) and the `v3` follow-up (`935c77e`,
 
 ---
 
-## 6. Credits & Acknowledgments
+## 6. `v4` (`dee7127` on `868803eb`) Forward-Compatibility Rebase (`10` files `+1,475 / -9`)
+
+Rebasing `v3` (`ee46715`) across `+716` upstream commits onto `868803eb` (`2026-12-23`, full Gate 1–4 report in [`v4_rebase_868803eb.md`](../benchmarks/v4_rebase_868803eb.md)) required adapting to header modularization (`#34725`, `#34513`), `#32741`'s templated `flash_attn_mask_to_sparse_indices<ncols1, oob, aligned, nthreads>` (capped at `nthreads = 512` for `ncols1 in {2, 4}` to eliminate a `STACK:16` spill at `1024` threads), and `#33024` `BF16` `mmq-few` outputs (`dst->type == GGML_TYPE_F32` guard), plus three live-hardware re-tunings:
+1. **`#31234` Native Quantized `fattn-tile` Crossover (`3ae778a`):** Upstream `flash_attn_tile` now reads `Q4_0`/`Q8_0` K/V directly without full-cache FP16 staging (`!use_sparse`). `v4` keeps `B = 1..2` (`1.23x..4.27x`), all sparse QSA `B = 1..8` (`3.19x..23.75x`), `!tile_quant`, and `D = 256` `B = 3..4` (`GQA <= 4` or short KV) on `flash_attn_ext_dp4a_sm61` while routing dense `D = 128` `B >= 3` and `D = 256` long-KV `B >= 5` cleanly to `#31234` `flash_attn_tile`.
+2. **`Q3_K` `sm_61` `MMVQ` Fusion Guard (`7e4eacd`):** Pure `Q3_K` `ffn_gate + ffn_up` fusion (`Qwen3-8B-Q3_K_M`) raised `mul_mat_vec_q<Q3_K, 1>` from `REG:82` (`11` blk/SM) to `REG:86/92` (`10` blk/SM); excluding `GGML_TYPE_Q3_K` flipped `Q3_K_M` `tg128` from `-2.78%` to `+0.77%` (`16K tg64 +5.72%`) while preserving `+6.16%` `tg128` (`16K tg64 +8.32%`) on `Q4_K_M`.
+3. **`#35431` Unified-MMA-Layout `mmq` Prefetch Gate (`dee7127`):** `#35431` shrank `mul_mat_q<Q4_K, 64>` down to `80` regs (`6` blk/SM); narrowing `use_y1_prefetch` strictly to `4`-block/SM kernels (`Q6_K J >= 40`, `IQ3_XXS/TQ1_0 J >= 64`) eliminated the `80 -> 92` reg (`6 -> 5` blk/SM) drop and flipped `Q4_K_M` `pp512`/`pp2048` from `-2.78% / -2.64%` to `+0.17% / +0.11%` (`0` new/increased spills across `7,242` kernels, `25,560/25,560` `test-backend-ops`, `48/48` `verify_sparse`, bit-exact WikiText-2 PPL, `Mean KLD = 0.000000` / `100.000%` top-p).
+
+---
+
+## 7. Credits & Acknowledgments
 
 - **Author & Validation Lead:** Kenneth Perry
 - **Lead Architectural & Planning Agent:** Gemini 4 Carbon (microarchitectural analysis, ablation design, qualification criteria, and review)

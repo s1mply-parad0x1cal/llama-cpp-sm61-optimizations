@@ -1,48 +1,31 @@
-From e5e44bf95b7646fb5943c78710c10eecd953cd04 Mon Sep 17 00:00:00 2001
+From dee7127550a1a3a27fd5c52486f6c6f2cda9a31d Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
-Date: Sat, 5 Dec 2026 21:41:26 -0500
+Date: Wed, 23 Dec 2026 11:05:31 -0500
 Subject: [PATCH 3/3] cuda(sm_61): use lop3 unpackers and by1 register prefetch
  in MMQ
 
-v2 refinements:
-- mmq.cuh: Gate use_y1_prefetch with !fallback && J >= 24, eliminating all 16
-  fallback=true stack spills vs ee46715 and restoring 4 blocks/SM without
-  wasted column loads on sparse J=8,16 MoE MUL_MAT_ID tiles while retaining
-  full J=64 prefill throughput.
+v4 rebase onto 868803eb:
+- quantize-unpack.cuh / mmq-load-tiles.cuh: Port sm_61 lop3 unpackers to unpack_scales_q3_K (moved to quantize-unpack.cuh) and #35431 unified-MMA-layout IQ3_XXS / IQ3_S MMQ tile loaders.
+- mmq.cuh: Gate sm_61 by1 activation register prefetch to 4-block/SM unified-MMA-layout kernels (!fallback && ((Q6_K && J >= 40) || ((IQ3_XXS || TQ1_0) && J >= 64))), preserving #35431's new 80-register 6-block/SM occupancy on Q4_K/Q3_K/Q5_K J=64 prefill.
 ---
- ggml/src/ggml-cuda/mmq-load-tiles.cuh | 20 +++++++++++++++
- ggml/src/ggml-cuda/mmq.cuh            | 37 ++++++++++++++++++++++++++-
- 2 files changed, 56 insertions(+), 1 deletion(-)
+ ggml/src/ggml-cuda/mmq-load-tiles.cuh  | 14 ++++++++++
+ ggml/src/ggml-cuda/mmq.cuh             | 38 +++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/quantize-unpack.cuh |  7 +++++
+ 3 files changed, 58 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
-index 9a5a6a4..643aaef 100644
+index 30f0850b..7a57b4ea 100644
 --- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 +++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
-@@ -1,6 +1,7 @@
- #pragma once
+@@ -5,6 +5,7 @@
  
- #include "vecdotq.cuh"
+ #include "mmq-config.cuh"
+ #include "quantize-unpack.cuh"
 +#include "lop3-sm61.cuh"
  
- #include "mmq.cuh"
- 
-@@ -631,9 +632,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
- 
- // The 6-bit scales 4*ksc .. 4*ksc + 3 of a q3_K block, minus 32, as int8.
- static __device__ __forceinline__ int unpack_scales_q3_K(const uint8_t * scales, const int ksc) {
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-+    const uint32_t sc_low  = static_cast<uint32_t>(get_int_b2(scales, ksc % 2)) >> (4 * (ksc / 2));
-+    const uint32_t sc_high = (static_cast<uint32_t>(get_int_b2(scales, 2)) >> (2 * ksc)) << 4;
-+    return ggml_cuda_sm61::sm61_q6_k_s8x4(sc_low, sc_high);
-+#else
-     const int sc_low  = (get_int_b2(scales, ksc % 2) >> (4 * (ksc / 2))) & 0x0F0F0F0F;
-     const int sc_high = ((get_int_b2(scales, 2) >> (2 * ksc)) << 4) & 0x30303030;
-     return __vsub4(sc_low | sc_high, 0x20202020);
-+#endif
- }
- 
- template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q3_K(
-@@ -1374,6 +1381,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+ // Fused gate/up/GLU: the weight tile alternates chunks of this many up and gate rows, so rows r and r + 8 of an MMA tile (same thread) pair up.
+ static constexpr int GGML_CUDA_MMQ_FUSION_ROWS = 8;
+@@ -1323,6 +1324,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
  #pragma unroll
          for (int l = 0; l < QR3_XXS; ++l) {
              const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
@@ -55,15 +38,15 @@ index 9a5a6a4..643aaef 100644
              const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
  
              const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-@@ -1381,6 +1394,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+@@ -1330,6 +1337,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
  
              const int signs1 = __vcmpne4(signs & 0x80402010, 0);
              const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
 +#endif
  
- #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
              x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
-@@ -1447,11 +1461,17 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+             x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
+@@ -1382,11 +1390,17 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                  iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
                  iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
  
@@ -79,20 +62,21 @@ index 9a5a6a4..643aaef 100644
              const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
 +#endif
  
- #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
              x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;
+             x_qs[i*sram_stride + 8*kqsx + (2*l+1)] = grid_h;
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index 3bf2def..57ca12c 100644
+index 9ab2cec0..26fba9e5 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
-@@ -972,13 +972,17 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
+@@ -264,13 +264,18 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
      float sum[J*I / (nwarps*warp_size)] = {0.0f};
  
      constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 +    constexpr int nthreads_y = nwarps * warp_size;
 +    constexpr int y1_regs_n  = (J * MMQ_TILE_Y_K + nthreads_y - 1) / nthreads_y;
-+    constexpr bool use_y1_prefetch =
-+        !fallback && J >= 24 && type != GGML_TYPE_Q2_K && type != GGML_TYPE_IQ4_XS;
++    constexpr bool use_y1_prefetch = !fallback && (
++        (type == GGML_TYPE_Q6_K && J >= 40) ||
++        ((type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_TQ1_0) && J >= 64));
  
      for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
          load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
@@ -104,7 +88,7 @@ index 3bf2def..57ca12c 100644
                  int l = l0 + threadIdx.y*warp_size + threadIdx.x;
  
                  tile_y[l] = by0[l];
-@@ -987,10 +991,40 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
+@@ -279,10 +284,40 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
  
          __syncthreads();
  
@@ -145,7 +129,7 @@ index 3bf2def..57ca12c 100644
          {
              const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
  #pragma unroll
-@@ -1000,6 +1034,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
+@@ -292,6 +327,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                  tile_y[l] = by0[l];
              }
          }
@@ -153,6 +137,34 @@ index 3bf2def..57ca12c 100644
  
          __syncthreads();
  
+diff --git a/ggml/src/ggml-cuda/quantize-unpack.cuh b/ggml/src/ggml-cuda/quantize-unpack.cuh
+index b71851b4..ce0f78c3 100644
+--- a/ggml/src/ggml-cuda/quantize-unpack.cuh
++++ b/ggml/src/ggml-cuda/quantize-unpack.cuh
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "common-math.cuh"
++#include "lop3-sm61.cuh"
+ 
+ #include <cstdint>
+ 
+@@ -152,9 +153,15 @@ static __device__ __forceinline__ int ggml_cuda_tq2_0_unpack4(const uint32_t q,
+ 
+ // The 6-bit scales 4*ksc .. 4*ksc + 3 of a q3_K block, minus 32, as int8.
+ static __device__ __forceinline__ int unpack_scales_q3_K(const uint8_t * scales, const int ksc) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++    const uint32_t sc_low  = static_cast<uint32_t>(get_int_b2(scales, ksc % 2)) >> (4 * (ksc / 2));
++    const uint32_t sc_high = (static_cast<uint32_t>(get_int_b2(scales, 2)) >> (2 * ksc)) << 4;
++    return ggml_cuda_sm61::sm61_q6_k_s8x4(sc_low, sc_high);
++#else
+     const int sc_low  = (get_int_b2(scales, ksc % 2) >> (4 * (ksc / 2))) & 0x0F0F0F0F;
+     const int sc_high = ((get_int_b2(scales, 2) >> (2 * ksc)) << 4) & 0x30303030;
+     return __vsub4(sc_low | sc_high, 0x20202020);
++#endif
+ }
+ 
+ static __device__ __forceinline__ int unpack_scales_q45_K(const int * scales, const int ksc) {
 -- 
 2.56.1
 

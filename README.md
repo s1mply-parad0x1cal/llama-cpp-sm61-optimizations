@@ -1,10 +1,10 @@
 # NVIDIA Pascal (`sm_61`) CUDA Optimizations for `llama.cpp`
 
-Targeted `ggml-cuda` kernel optimizations for NVIDIA Pascal **Compute Capability `6.1` (`sm_61`)** GPUs (tested on GeForce GTX 1070 Founders Edition `8 GiB` GDDR5 @ `256 GB/s`, upstream `llama.cpp` `ee46715` / `b12927` → current **v3** stack `e5e44bf`), delivering **`+38.1%..+38.6%`** isolated `llama-bench` verification throughput (`pp=2 @ d=16384`), **`+36.7%..+37.2%`** `B=2 @ 16K` `llama-batched-bench`, up to **`+26.3%`** (`pp=8 @ d=16384`), and **`4.19x–22.67x`** on `16K` `kpool=4` sparse QSA masks with **`0` new or increased register spills** across all `8,304` compiled CUDA kernels (`22,409/22,409` `test-backend-ops` on `CUDA0`, `48/48` sparse compaction checks, bit-exact WikiText-2 PPL, `Mean KLD <= 1e-6` on both `f16` and `q8_0` KV).
+Targeted `ggml-cuda` kernel optimizations for NVIDIA Pascal **Compute Capability `6.1` (`sm_61`)** GPUs (tested on GeForce GTX 1070 Founders Edition `8 GiB` GDDR5 @ `256 GB/s`, rebased onto current upstream `llama.cpp` **`868803eb`** → **v4** stack **`dee7127`**; historical `ee46715` → `v3 e5e44bf` benchmarks also preserved), delivering **`+31.8%..+32.9%`** (`Qwen3-8B` on `868803eb`) to **`+38.1%..+38.6%`** (`Qwen3.5-9B` on `ee46715`) isolated `llama-bench` verification throughput (`pp=2 @ d=16384`), **`+30.1%..+30.2%`** `B=2 @ 16K` `llama-batched-bench`, up to **`+24.7%`** (`pp=8 @ d=16384`), and **`3.19x–23.75x`** on `16K` `kpool=4` sparse QSA masks with **`0` new or increased register spills** across all `7,242` compiled CUDA kernels (`25,560/25,560` `test-backend-ops` on `CUDA0`, `48/48` sparse compaction checks, bit-exact WikiText-2 PPL, `Mean KLD = 0.000000` with `100.000%` top-p parity on both `f16` and `q8_0` KV).
 
-All changes are confined strictly to `ggml/src/ggml-cuda/` (`9` files, `+1,476 / -10` lines in `e5e44bf`) and gated cleanly (`__CUDA_ARCH__ == 610` / `GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A`), leaving non-Pascal CUDA, Vulkan, and CPU backends untouched.
+All changes are confined strictly to `ggml/src/ggml-cuda/` (`10` files, `+1,475 / -9` lines in `dee7127`) and gated cleanly (`__CUDA_ARCH__ == 610` / `GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A`), leaving non-Pascal CUDA, Vulkan, and CPU backends untouched.
 
-> **Which patches to apply:** Use the current **v3 (`e5e44bf`)** patches in [`patches/`](./patches/) — either the 3-commit `git am` series (`0001-*.patch`, `0002-*.patch`, `0003-*.patch`) **or** the single combined diff (`combined-sm61-ee46715-to-e5e44bf.patch`), **not both**. All superseded `v1`/`v2` patch files have been removed. See [`benchmarks/v3_p40_moe_qsa_rectification.md`](./benchmarks/v3_p40_moe_qsa_rectification.md), [`benchmarks/v2_regression_rectification.md`](./benchmarks/v2_regression_rectification.md), and [`docs/COMMUNITY_FEEDBACK.md`](./docs/COMMUNITY_FEEDBACK.md).
+> **Which patches to apply:** Use the current **v4 (`dee7127` on `868803eb`)** patches in [`patches/`](./patches/) — either the 3-commit `git am` series (`0001-*.patch`, `0002-*.patch`, `0003-*.patch`) **or** the single combined diff (`combined-sm61-868803eb-to-dee7127.patch`), **not both**. All superseded `v1`/`v2`/`v3` patch files have been removed. See [`benchmarks/v4_rebase_868803eb.md`](./benchmarks/v4_rebase_868803eb.md), [`benchmarks/v3_p40_moe_qsa_rectification.md`](./benchmarks/v3_p40_moe_qsa_rectification.md), and [`docs/COMMUNITY_FEEDBACK.md`](./docs/COMMUNITY_FEEDBACK.md).
 
 ---
 
@@ -18,12 +18,24 @@ All changes are confined strictly to `ggml/src/ggml-cuda/` (`9` files, `+1,476 /
 
 ---
 
-## Headline Results (`Qwen3.5-9B-MTP` on GTX 1070 FE `8 GiB`)
+## Headline Results (GTX 1070 FE `8 GiB`)
 
-- **Baseline:** upstream `llama.cpp` `ee46715`
-- **Patched (current v3):** `ee46715` + [`patches/0001..0003`](./patches/) (`e5e44bf`) — full Gate 1–4 dataset in [`benchmarks/v3_p40_moe_qsa_rectification.md`](./benchmarks/v3_p40_moe_qsa_rectification.md).
+- **Current v4 (`868803eb` → `dee7127`, `Qwen3-8B` `D=128, GQA=4`):** Full Gate 1–4 dataset in [`benchmarks/v4_rebase_868803eb.md`](./benchmarks/v4_rebase_868803eb.md).
+- **Historical v3 (`ee46715` → `e5e44bf`, `Qwen3.5-9B-MTP` `D=256, GQA=4`):** Full dataset preserved in [`benchmarks/v3_p40_moe_qsa_rectification.md`](./benchmarks/v3_p40_moe_qsa_rectification.md).
 
-### 1. Isolated Kernel & Batched Throughput (`v3 e5e44bf`)
+### 0. Current `v4` (`868803eb` → `dee7127`) on `Qwen3-8B` (`Q4_K_M` & `Q3_K_M`, `q8_0/q8_0` KV)
+
+| Workload | `Qwen3-8B-Q4_K_M` (`mmq`) | `Qwen3-8B-Q3_K_M` (`mmq`) | `Qwen3-8B-Q4_K_M` (`nommq 16K`) | `Qwen3-8B-Q3_K_M` (`nommq 16K`) |
+|---|---:|---:|---:|---:|
+| `pp=512` / `pp=2048` (`d=0`) | `563.17 -> 564.16` (`+0.2%`) / `501.46 -> 502.01` (`+0.1%`) | `559.14 -> 560.55` (`+0.3%`) / `498.48 -> 499.70` (`+0.2%`) | — | — |
+| `tg=128` (`d=0`) | `30.04 -> 31.90` (**`+6.2%`**) | `34.51 -> 34.77` (`+0.8%`) | — | — |
+| `tg=64` / `pl=1` (`d=16384`) | `19.10 -> 20.69` (**`+8.3%`**) | `20.68 -> 21.86` (**`+5.7%`**) | `19.04 -> 20.66` (**`+8.5%`**) | `20.70 -> 21.70` (**`+4.8%`**) |
+| `pp=2` / `pl=2` (`d=16384`) | `27.42 -> 36.12` (**`+31.8%`**) | `27.27 -> 36.25` (**`+32.9%`**) | `27.18 -> 35.39` (**`+30.2%`**) | `27.08 -> 35.22` (**`+30.1%`**) |
+| `pp=3..6` / `pl=3..6` (`d=16384`) | `1.00x` (`#31234` `fattn-tile`) | `1.00x` (`#31234` `fattn-tile`) | `1.00x` (`-0.07%..+0.10%`) | `1.00x` (`-0.21%..+0.10%`) |
+| `pp=7` / `pl=7` (`d=16384`) | `67.34 -> 77.35` (**`+14.9%`**) | `66.91 -> 74.70` (**`+11.6%`**) | `65.15 -> 71.43` (**`+9.6%`**) | `63.09 -> 69.05` (**`+9.5%`**) |
+| `pp=8` / `pl=8` (`d=16384`) | `70.01 -> 87.32` (**`+24.7%`**) | `70.40 -> 84.96` (**`+20.7%`**) | `68.15 -> 79.55` (**`+16.7%`**) | `66.48 -> 77.41` (**`+16.4%`**) |
+
+### 1. Historical `v3` (`ee46715` → `e5e44bf`) on `Qwen3.5-9B-MTP` (`D=256, GQA=4`)
 
 `llama-bench` (`-DGGML_CUDA_FORCE_MMQ=ON`, `-b 512 -ub 512 -r 3 -fa 1 -ctk q8_0 -ctv q8_0`; matched `50..52 -> 70 °C` blocks on `UD-Q3_K_XL` and `UD-Q4_K_XL`) and `llama-batched-bench` (`nommq`, `16K`, `q8_0/q8_0` KV on `UD-Q3_K_XL` and `UD-IQ3_XXS`):
 
@@ -62,23 +74,23 @@ Selected single-request server timings from the initial Phase 4 (`6d7db93`) stud
 
 ---
 
-## What Changed (3 Focused Patches — v3 `e5e44bf`)
+## What Changed (3 Focused Patches — v4 `dee7127` on `868803eb`)
 
 ### Patch Files in `patches/` (Pick One Method)
 
-- **Method 1 — 3-commit series (`git am -3`, recommended):** Apply `patches/0001-*.patch`, `patches/0002-*.patch`, and `patches/0003-*.patch` in order (`935c77e`, `2d14824`, `e5e44bf`).
-- **Method 2 — Single combined diff (`git apply`):** Apply `patches/combined-sm61-ee46715-to-e5e44bf.patch` (identical `9`-file `+1,476 / -10` diff).
-- **Important:** Apply **either** `0001..0003` **or** `combined-sm61-ee46715-to-e5e44bf.patch` — **never both**. All superseded `v1`/`v2` patches have been removed.
+- **Method 1 — 3-commit series (`git am -3`, recommended):** Apply `patches/0001-*.patch`, `patches/0002-*.patch`, and `patches/0003-*.patch` in order (`3ae778a`, `7e4eacd`, `dee7127`).
+- **Method 2 — Single combined diff (`git apply`):** Apply `patches/combined-sm61-868803eb-to-dee7127.patch` (identical `10`-file `+1,475 / -9` diff).
+- **Important:** Apply **either** `0001..0003` **or** `combined-sm61-868803eb-to-dee7127.patch` — **never both**. All superseded `v1`/`v2`/`v3` patches have been removed.
 
-1. **`patches/0001-cuda-sm_61-native-dp4a-GQA-FlashAttention-batch-1.8-.patch`** (`935c77e`)
+1. **`patches/0001-cuda-sm_61-native-dp4a-GQA-FlashAttention-batch-1.8-.patch`** (`3ae778a`)
    - Adds `flash_attn_ext_dp4a_sm61` (`D in {128, 256}`, `B = 1..8`, `Q8_0`/`Q4_0`/`Q4_1` KV) with compressed `KV_smem` staging (`2,560..8,704 B`/block), pure `int8x4` `__dp4a` on `Q8_0` K, algebraic `-8 * Q_ds.y` zero-point folded `__dp4a` on `Q4_0` K, and FP32 register `P * V` accumulation (avoiding Pascal's `1:64` FP16 throughput penalty).
-   - **v3:** Enables upstream sparse-mask compaction (`use_sparse = true`, extending `ggml_cuda_flash_attn_ext_compact_mask` cleanly from `ncols1 in {1, 8}` to `{1, 2, 4, 8}` via `compact_mask_kernel_t` when `ncols1 * n_kv_max <= n_kv / 2`), eliminating `v2`'s per-tile mask scan and 5th `__syncthreads` barrier on `kpool = 4` QSA workloads (**`4.19x..22.67x`** on `16K` QSA, **`1.41x..2.20x`** even with disjoint `B = 6` masks); routes dense `B=5..8` (`n_kv_eff > 2048` on `D=128` / `Hkv<=2` / `GQA%8==0`, and `8K B=6` `kpool=4` when `!use_sparse`) and `D=128 GQA%8==0` (`n_kv_eff <= 512 || > 2048`) to `flash_attn_tile` cleanly; fixes `!gqa_opt_applies` per-head mask dispatch; falls back to stock `flash_attn_ext_vec` for `D=128 B=1` dense short KV (`<=512` or `Hkv<=2, <=1024`); and leaves `fattn-tile.cuh` and `flash_attn_ext_vec` untouched (`0` new spills).
-2. **`patches/0002-cuda-sm_61-add-lop3-unpackers-enable-dense-ncols-1-f.patch`** (`2d14824`)
-   - Adds compile-time verified `lop3.b32` bit-unpackers (`lop3-sm61.cuh`) plus `mul_pow2_sub1_ptx` (`shl.b32 + sub.u32` replacing `*63, *7, *255` `XMAD` chains) and `* 0x0081u` 16-bit nibble expansion. **v3** preserves exact upstream `MMVQ` register counts across `Q3_K`, `Q4_K`, `Q6_K`, `IQ3_XXS`, and `IQ3_S` (using only single-op `lop3_and_or` in `vec_dot_q5_K_q8_1_impl_vmmq`, eliminating `Q3_K` `N=1` `REG:82 -> 92` and `Q6_K`/`IQ3_S` occupancy cliffs).
-   - Restricts `sm_61` fusion in `fusion.cu` strictly to `GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A && tensor->op == GGML_OP_MUL_MAT` (`ncols_dst == 1` dense), eliminating all `GGML_OP_MUL_MAT_ID` `STACK:16` MoE fusion spills (`IQ2_XS`, `Q3_K`, `IQ3_*`, `IQ2_*`, `IQ1_M`, `TQ2_0`).
-   - Adds register-streamed `mul_mat_q_few_dp4a` (`__launch_bounds__(128, 4)`, `0 B` weight/activation smem, guarded with `GGML_CUDA_CC_IS_NVIDIA`) dispatched at `min_ncols = 7` for `Q3_K, Q4_K, Q5_K` and `8` for `Q8_0, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS` (keeping `210 B` 2B-aligned `Q6_K` on `MMVQ`).
-3. **`patches/0003-cuda-sm_61-use-lop3-unpackers-and-by1-register-prefe.patch`** (`e5e44bf`)
-   - Extends `lop3-sm61.cuh` unpackers into `mmq-load-tiles.cuh` and adds `__CUDA_ARCH__ == 610` `by1` activation register prefetch (`use_y1_prefetch`) in `mmq.cuh`, gated with `!fallback && J >= 24` so all `16` `fallback=true` stack spills vanish and sparse `J=8,16` MoE `MUL_MAT_ID` retains `4` blocks/SM while keeping full `J=64` prefill gains.
+   - **v4 (`868803eb`):** Updates split `common-*.cuh` / `fattn-vec-quant.cuh` headers; extends `#32741` `launch_mask_to_sparse_indices<aligned, nthreads>` to `ncols1 in {1, 2, 4, 8}` (capping `ncols1 in {2, 4}` at `nthreads = 512` for `0` stack spills on `sm_61`, **`3.19x..23.75x`** on `16K` `kpool=4` QSA); and updates `dp4a_sm61_prefer_vec` for upstream `#31234` native quantized `fattn-tile` (keeping `B = 1..2`, all sparse QSA `B = 1..8`, `!tile_quant` `Q4_1`/mixed KV, and `D = 256` `B = 3..4` on `dp4a_sm61` while routing dense `D = 128` `B >= 3` and `D = 256` long-KV `B >= 5` cleanly to `#31234` quantized `flash_attn_tile`).
+2. **`patches/0002-cuda-sm_61-add-lop3-unpackers-enable-dense-ncols-1-f.patch`** (`7e4eacd`)
+   - Adds compile-time verified `lop3.b32` bit-unpackers (`lop3-sm61.cuh`) plus `mul_pow2_sub1_ptx` (`shl.b32 + sub.u32` replacing `*63, *7, *255` `XMAD` chains) and `* 0x0081u` 16-bit nibble expansion, preserving exact upstream `MMVQ` register counts across `Q3_K`, `Q4_K`, `Q6_K`, `IQ3_XXS`, and `IQ3_S` (using only single-op `lop3_and_or` in `vec_dot_q5_K_q8_1_impl_vmmq`).
+   - Restricts `sm_61` fusion in `fusion.cu` strictly to `GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A && tensor->op == GGML_OP_MUL_MAT && src0->type != GGML_TYPE_Q3_K` (`ncols_dst == 1` dense), avoiding `GGML_OP_MUL_MAT_ID` `STACK:16` MoE spills and pure-`Q3_K` `82 -> 86/92` register occupancy drops while preserving **`+6.2%`** `Q4_K` `tg128` fusion gains.
+   - Adds register-streamed `mul_mat_q_few_dp4a` (`__launch_bounds__(128, 4)`, `0 B` weight/activation smem, guarded with `GGML_CUDA_CC_IS_NVIDIA` and `dst->type == GGML_TYPE_F32`) dispatched at `min_ncols = 7` for `Q3_K, Q4_K, Q5_K` and `8` for `Q8_0, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS` (keeping `210 B` 2B-aligned `Q6_K` on `MMVQ`).
+3. **`patches/0003-cuda-sm_61-use-lop3-unpackers-and-by1-register-prefe.patch`** (`dee7127`)
+   - Ports `lop3-sm61.cuh` unpackers into `quantize-unpack.cuh` (`unpack_scales_q3_K`) and `#35431` unified-MMA-layout `mmq-load-tiles.cuh` (`IQ3_XXS`, `IQ3_S`), and gates `__CUDA_ARCH__ == 610` `by1` activation register prefetch (`use_y1_prefetch`) in `mmq.cuh` strictly to `4`-block/SM unified-MMA kernels (`!fallback && ((Q6_K && J >= 40) || ((IQ3_XXS || TQ1_0) && J >= 64))`), preserving `#35431`'s new `80`-register `6`-block/SM occupancy on `Q4_K`/`Q3_K`/`Q5_K` `J = 64` prefill.
 
 ### Key Negative Findings (Preserved in [`docs/TECHNICAL_DOSSIER.md`](./docs/TECHNICAL_DOSSIER.md))
 
@@ -103,15 +115,15 @@ Use [`AGENT_ADOPT_PROMPT.md`](./AGENT_ADOPT_PROMPT.md) to have a coding agent:
 ## Option B: Manual Worktree Apply, Build & Benchmark
 
 ```bash
-# 1. Create a clean isolated worktree on upstream llama.cpp (ee46715 recommended)
-git -C /path/to/llama.cpp worktree add -b sm61-opt /path/to/worktree ee46715
+# 1. Create a clean isolated worktree on upstream llama.cpp (868803eb recommended)
+git -C /path/to/llama.cpp worktree add -b sm61-opt /path/to/worktree 868803eb
 
 # Apply EITHER the 3-commit series:
 git -C /path/to/worktree am -3 /path/to/llama-cpp-sm61-optimizations/patches/0001-*.patch \
                               /path/to/llama-cpp-sm61-optimizations/patches/0002-*.patch \
                               /path/to/llama-cpp-sm61-optimizations/patches/0003-*.patch
 # OR the equivalent single combined patch (do NOT apply both):
-# git -C /path/to/worktree apply /path/to/llama-cpp-sm61-optimizations/patches/combined-sm61-ee46715-to-e5e44bf.patch
+# git -C /path/to/worktree apply /path/to/llama-cpp-sm61-optimizations/patches/combined-sm61-868803eb-to-dee7127.patch
 
 # 2. Build Release for sm_61 with MMQ enabled (add -DGGML_VULKAN=ON etc. if co-serving)
 cmake -S /path/to/worktree -B /path/to/worktree/build-sm61 -G Ninja \

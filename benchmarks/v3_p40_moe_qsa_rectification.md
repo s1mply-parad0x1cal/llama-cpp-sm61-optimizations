@@ -1,8 +1,11 @@
 # v3 Rectification: P40 MoE Fusion Spills, Q3_K MMVQ Occupancy & kpool=4 QSA Sparse Compaction (`ee46715` vs `v2 327c0d4` vs `v3 e5e44bf`)
 
+> [!NOTE]
+> **Historical `ee46715` (`v3`) report:** The patch stack in [`patches/`](../patches/) has since been rebased and re-verified on upstream `llama.cpp` **`868803eb`** (`2026-12-23`, **v4 `dee7127`**). See [`v4_rebase_868803eb.md`](./v4_rebase_868803eb.md) for current `868803eb` Gate 1–4 results.
+
 - **Base Commit:** Upstream `llama.cpp` `ee46715` (`b12927`)
 - **v2 Patch Stack (superseded):** `1a73383`, `782d0dc`, `327c0d4`
-- **Current v3 Patch Stack:** `935c77e`, `2d14824`, `e5e44bf` (`9` files under `ggml/src/ggml-cuda/`, `+1,476 / -10` lines)
+- **v3 Patch Stack (historical, superseded by v4 `dee7127` on `868803eb`):** `935c77e`, `2d14824`, `e5e44bf` (`9` files under `ggml/src/ggml-cuda/`, `+1,476 / -10` lines)
 - **Test Bench:** NVIDIA GeForce GTX 1070 FE (`GP104`, `sm_61`, `8,107 MiB` usable GDDR5 @ `256 GB/s`, `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0`, isolated `< 64 MiB` idle VRAM, `< 55 °C` block starts, `<= 74 °C` peak, CUDA `12.9`, Driver `580.196.07`)
 - **Evaluated Configurations:** Both stock community CMake flags (`nommq`: `-DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FA=ON -DGGML_VULKAN=OFF -DGGML_NATIVE=OFF`) and MMQ-forced (`mmq`: adding `-DGGML_CUDA_FORCE_MMQ=ON`)
 
