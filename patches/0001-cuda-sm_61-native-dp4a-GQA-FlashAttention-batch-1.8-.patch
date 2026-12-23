@@ -1,6 +1,6 @@
-From 0f61dae1602e800ffd9a170679fa3866c9f42bd2 Mon Sep 17 00:00:00 2001
+From e4880c10d177bd5bbc7efa2d582a827121ad6006 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
-Date: Wed, 23 Dec 2026 11:05:31 -0500
+Date: Wed, 23 Dec 2026 16:47:45 -0500
 Subject: [PATCH 1/3] cuda(sm_61): native dp4a GQA FlashAttention (batch 1..8),
  sparse QSA compaction, and spill fix
 
@@ -9,9 +9,9 @@ v4 rebase onto 868803eb:
 - fattn.cu: Extend launch_mask_to_sparse_indices<aligned, nthreads> to ncols1 in {1,2,4,8} (capping ncols1 in {2,4} at nthreads=512 so sm_61 stays at 0 stack spills); guard dp4a_sm61_supported with GGML_CUDA_CC_IS_NVIDIA(cc) && !bias_indexed && !kv_rows; update B=3..8 crossover for #31234 native quantized fattn-tile (routing dense D=128 B>=3 and D=256 long-KV B>=5 to quantized fattn-tile while keeping B=1..2, sparse QSA B=1..8, and D=256 B=3..4 on dp4a_sm61).
 ---
  ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh | 423 +++++++++++++++++++++++++
- ggml/src/ggml-cuda/fattn-vec.cuh       |  59 ++++
+ ggml/src/ggml-cuda/fattn-vec.cuh       |  63 ++++
  ggml/src/ggml-cuda/fattn.cu            |  78 ++++-
- 3 files changed, 554 insertions(+), 6 deletions(-)
+ 3 files changed, 558 insertions(+), 6 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
 
 diff --git a/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh b/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
@@ -444,31 +444,30 @@ index 000000000..1bed611bd
 +    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, WARP_SIZE, false, false, false, use_sparse);
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
-index e39c625e4..4bbf575c2 100644
+index e39c625e4..402870814 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
-@@ -4,6 +4,7 @@
- #include "common-math.cuh"
- #include "fattn-common.cuh"
- #include "fattn-vec-quant.cuh"
+@@ -595,8 +595,71 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
+     launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
+ }
+ 
 +#include "fattn-dp4a-sm61.cuh"
- 
- static int ggml_cuda_fattn_vec_get_nthreads_host(const int cc) {
-     return 128;
-@@ -606,6 +607,64 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
-     // the kv_rows variant exists for one query per sequence without softcap
-     GGML_ASSERT(!dst->src[5] || (Q->ne[1] == 1 && logit_softcap == 0.0f));
- 
++
+ template <int D, ggml_type type_K, ggml_type type_V>
+ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 +    if constexpr ((D == 128 || D == 256) &&
 +            (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) &&
 +            (type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1)) {
 +        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 +        if (cc == GGML_CUDA_CC_DP4A && !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
++            const ggml_tensor * Q    = dst->src[0];
 +            const ggml_tensor * K    = dst->src[1];
 +            const ggml_tensor * V    = dst->src[2];
 +            const ggml_tensor * mask = dst->src[3];
-+            float max_bias = 0.0f;
-+            memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
++            float max_bias      = 0.0f;
++            float logit_softcap = 0.0f;
++            memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
++            memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 +            const int gqa_ratio = Q->ne[2] / K->ne[2];
 +            bool kv_mask_aligned = mask && mask->ne[2] == 1 && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
 +            if (kv_mask_aligned) {
@@ -517,9 +516,9 @@ index e39c625e4..4bbf575c2 100644
 +        }
 +    }
 +
-     if (Q->ne[1] == 1) {
-         constexpr int cols_per_block = 1;
-         if (logit_softcap == 0.0f) {
+     const ggml_tensor * KQV = dst;
+     const ggml_tensor * Q   = dst->src[0];
+ 
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
 index 2460f385d..e95f54eb7 100644
 --- a/ggml/src/ggml-cuda/fattn.cu

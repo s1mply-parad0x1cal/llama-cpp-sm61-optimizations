@@ -1,6 +1,6 @@
 # Community Feedback & External Benchmark Log
 
-Local log of third-party hardware reports, verification runs, and rectification passes for the `sm_61` patch stack. Initial reports evaluated **v1** (`6d7db93`) and **v2** (`327c0d4`) on `ee46715`, resolved in **v3** (`e5e44bf`), and subsequently forward-ported across `+716` upstream commits onto **`868803eb`** in the current **v4** stack (**`81b49b9`**) now shipped in [`patches/`](../patches/).
+Local log of third-party hardware reports, verification runs, and rectification passes for the `sm_61` patch stack. Initial reports evaluated **v1** (`6d7db93`) and **v2** (`327c0d4`) on `ee46715`, resolved in **v3** (`e5e44bf`), and subsequently forward-ported across `+716` upstream commits onto **`868803eb`** in the current **v4** stack (**`7f5e678`**) now shipped in [`patches/`](../patches/).
 
 ---
 
@@ -113,8 +113,8 @@ All three root causes are fixed in `v3` (`935c77e`, `2d14824`, `e5e44bf`):
 
 ---
 
-## 2026-12-23 — Forward-Compatibility Rebase onto Upstream `868803eb` (`v4 81b49b9`)
+## 2026-12-23 — Forward-Compatibility Rebase onto Upstream `868803eb` (`v4 7f5e678`)
 
-Following community commentary that current upstream `llama.cpp` (`+716` commits past `ee46715`) no longer applied `v3` (`e5e44bf`) cleanly due to `ggml-cuda` header modularization (`#34725`, `#34513`), sparse compaction rewrite (`#32741`), `BF16` `mmq-few` outputs (`#33024`), unified-MMA-layout `dp4a` MMQ (`#35431`), and native quantized `fattn-tile` (`#31234`), the stack was ported and re-tuned on **`868803eb`** as **v4 (`0f61dae`, `dbe108a`, `81b49b9`)** with built-in `!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)` + `__builtin_trap()` dual-backend guards (full Gate 1–4 report in [v4_rebase_868803eb.md](../benchmarks/v4_rebase_868803eb.md)):
+Following community commentary that current upstream `llama.cpp` (`+716` commits past `ee46715`) no longer applied `v3` (`e5e44bf`) cleanly due to `ggml-cuda` header modularization (`#34725`, `#34513`), sparse compaction rewrite (`#32741`), `BF16` `mmq-few` outputs (`#33024`), unified-MMA-layout `dp4a` MMQ (`#35431`), and native quantized `fattn-tile` (`#31234`), the stack was ported and re-tuned on **`868803eb`** as **v4 (`e4880c1`, `01e55bd`, `7f5e678`)** with built-in `!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)` + `__builtin_trap()` dual-backend guards and conflict-free `gfx1030` hunk separation (full Gate 1–4 report in [v4_rebase_868803eb.md](../benchmarks/v4_rebase_868803eb.md)):
 - **Gate 1 & 2:** `0` new/increased spills across all `7,242` CUDA kernels (`nommq` and `mmq`), `48/48` `verify_sparse` PASS, `25,560/25,560` `test-backend-ops` PASS on `CUDA0`, bit-exact WikiText-2 PPL (`9.6734` on `Qwen3-8B-Q4_K_M`, `10.1477` on `Qwen3-8B-Q3_K_M`), and `Mean KLD = 0.000000` (`100.000%` top-p parity) on both `f16` and `q8_0` KV.
 - **Gate 3 & 4:** Re-tuned `fattn.cu` crossover for `#31234` quantized `fattn-tile`, excluded `Q3_K` from `sm_61` `MMVQ` fusion (`82 -> 86/92` reg guard), and narrowed `#35431` `mmq.cuh` `use_y1_prefetch` to `4`-block/SM kernels (`Q6_K J>=40`, `IQ3_XXS/TQ1_0 J>=64`), delivering **`3.19x..23.75x`** on `16K kpool=4` QSA, **`+30.1%..+32.9%`** at `16K B=2`, **`+4.8%..+8.5%`** at `16K B=1`, **`+9.5%..+24.7%`** at `16K B=7..8`, and positive `pp512`/`pp2048`/`tg128` across both `Qwen3-8B-Q3_K_M` and `Qwen3-8B-Q4_K_M`, with clean `git apply --check` against `868803eb`.

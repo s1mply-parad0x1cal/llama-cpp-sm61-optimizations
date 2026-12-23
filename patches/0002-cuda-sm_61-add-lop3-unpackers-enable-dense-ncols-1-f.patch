@@ -1,6 +1,6 @@
-From dbe108a821cf2a222859b31b7a8735b6c5739c81 Mon Sep 17 00:00:00 2001
+From 01e55bdefcc4be24fc41edc671f093629d2e41c1 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
-Date: Wed, 23 Dec 2026 11:05:31 -0500
+Date: Wed, 23 Dec 2026 16:47:45 -0500
 Subject: [PATCH 2/3] cuda(sm_61): add lop3 unpackers, enable dense ncols=1
  fusion, and add dp4a mmq-few kernel
 

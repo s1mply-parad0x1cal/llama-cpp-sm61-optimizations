@@ -1,6 +1,6 @@
-From 81b49b9f5aa7147ea68958c8b30d6d60cd8a02b5 Mon Sep 17 00:00:00 2001
+From 7f5e6780a857fcdc9137151d37d813ef88eaa664 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
-Date: Wed, 23 Dec 2026 11:05:31 -0500
+Date: Wed, 23 Dec 2026 16:47:45 -0500
 Subject: [PATCH 3/3] cuda(sm_61): use lop3 unpackers and by1 register prefetch
  in MMQ
 
@@ -8,13 +8,13 @@ v4 rebase onto 868803eb:
 - quantize-unpack.cuh / mmq-load-tiles.cuh: Port sm_61 lop3 unpackers to unpack_scales_q3_K (moved to quantize-unpack.cuh) and #35431 unified-MMA-layout IQ3_XXS / IQ3_S MMQ tile loaders.
 - mmq.cuh: Gate sm_61 by1 activation register prefetch to 4-block/SM unified-MMA-layout kernels (!fallback && ((Q6_K && J >= 40) || ((IQ3_XXS || TQ1_0) && J >= 64))), preserving #35431's new 80-register 6-block/SM occupancy on Q4_K/Q3_K/Q5_K J=64 prefill.
 ---
- ggml/src/ggml-cuda/mmq-load-tiles.cuh  | 14 ++++++++++
- ggml/src/ggml-cuda/mmq.cuh             | 38 +++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/mmq-load-tiles.cuh  | 41 ++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq.cuh             | 38 +++++++++++++++++++++++-
  ggml/src/ggml-cuda/quantize-unpack.cuh |  7 +++++
- 3 files changed, 58 insertions(+), 1 deletion(-)
+ 3 files changed, 85 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
-index 30f0850b5..c7a1f53b9 100644
+index 30f0850b5..79a3f1540 100644
 --- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 +++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 @@ -5,6 +5,7 @@
@@ -25,45 +25,74 @@ index 30f0850b5..c7a1f53b9 100644
  
  // Fused gate/up/GLU: the weight tile alternates chunks of this many up and gate rows, so rows r and r + 8 of an MMA tile (same thread) pair up.
  static constexpr int GGML_CUDA_MMQ_FUSION_ROWS = 8;
-@@ -1323,6 +1324,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
- #pragma unroll
-         for (int l = 0; l < QR3_XXS; ++l) {
-             const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
+@@ -1315,6 +1316,23 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+         }
+ 
+         const block_iq3_xxs * bxi = (const block_iq3_xxs *) x + kbx0 + i*stride;
 +#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-+            const uint32_t signs8 = ggml_cuda_sm61::sm61_iq3xxs_signs8(aux32 >> (7*l));
++        const int2      q3_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
++        const uint8_t * q3        = (const uint8_t *) &q3_packed;
++        const uint32_t  aux32     = get_int_b2(bxi->qs, QK_K/16 + kqsx);
++#pragma unroll
++        for (int l = 0; l < QR3_XXS; ++l) {
++            const int2     grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
++            const uint32_t signs8   = ggml_cuda_sm61::sm61_iq3xxs_signs8(aux32 >> (7*l));
 +
-+            const int grid_l = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, signs8);
-+            const int grid_h = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.y, signs8 >> 4);
++            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, signs8);
++            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.y, signs8 >> 4);
++        }
++        const int ls = aux32 >> 28;
++        const float d = bxi->d;
++        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
++        x_df[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = (ls*d + d/2)/2;
 +#else
-             const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
  
-             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-@@ -1330,6 +1337,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
- 
-             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+         const int2 q3_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
+         const uint8_t * q3 = (const uint8_t *) &q3_packed;
+@@ -1339,6 +1357,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+         const float d = bxi->d;
+         constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+         x_df[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = (ls*d + d/2)/2;
 +#endif
+     }
+ }
  
-             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
-             x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
-@@ -1382,11 +1390,17 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
-                 iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
-                 iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
+@@ -1367,6 +1386,27 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+         }
  
+         const block_iq3_s * bxi = (const block_iq3_s *) x + kbx0 + i*stride;
 +#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++        const int2      qs_packed       = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
++        const uint8_t * qs              = (const uint8_t *) &qs_packed;
++        const int       qh              = bxi->qh[kqsx];
++        const int       signs_packed_32 = get_int_b2(bxi->signs, kqsx);
++        const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
++#pragma unroll
++        for (int l = 0; l < QR3_S; ++l) {
++            const int2 grid_pos = make_int2(
++                iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
++                iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
 +            const uint32_t sp = signs_packed_8[l];
-+            const int grid_l = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, sp);
-+            const int grid_h = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.y, sp >> 4);
++
++            x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, sp);
++            x_qs[i*sram_stride + 8*kqsx + (2*l+1)] = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.y, sp >> 4);
++        }
++        const int ls = 1 + 2*((bxi->scales[kqsx/2] >> (((2*kqsx) << 1) & 0x04)) & 0x0F);
++        const float d = bxi->d;
++        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
++        x_df[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = ls*d;
 +#else
-             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
-             const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
  
-             const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+         const int2      qs_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
+         const uint8_t * qs        = (const uint8_t *) &qs_packed;
+@@ -1396,6 +1436,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+         const float d = bxi->d;
+         constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+         x_df[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = ls*d;
 +#endif
+     }
+ }
  
-             x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;
-             x_qs[i*sram_stride + 8*kqsx + (2*l+1)] = grid_h;
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
 index 9ab2cec09..cf6937ab3 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
