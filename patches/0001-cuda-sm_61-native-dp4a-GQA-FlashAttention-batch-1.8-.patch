@@ -1,4 +1,4 @@
-From 3ae778acf78a4b9a57b7e23e412f68c321685279 Mon Sep 17 00:00:00 2001
+From 0f61dae1602e800ffd9a170679fa3866c9f42bd2 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
 Date: Wed, 23 Dec 2026 11:05:31 -0500
 Subject: [PATCH 1/3] cuda(sm_61): native dp4a GQA FlashAttention (batch 1..8),
@@ -8,18 +8,18 @@ v4 rebase onto 868803eb:
 - fattn-dp4a-sm61.cuh / fattn-vec.cuh: Update split common-*.cuh and fattn-vec-quant.cuh includes; keep native int8 dp4a GQA FlashAttention (B=1..8, D in {128,256}, Q8_0/Q4_0/Q4_1 KV) with sparse-mask compaction (use_sparse = true when ncols1 * n_kv_max <= n_kv / 2) and STACK:0 LOCAL:0.
 - fattn.cu: Extend launch_mask_to_sparse_indices<aligned, nthreads> to ncols1 in {1,2,4,8} (capping ncols1 in {2,4} at nthreads=512 so sm_61 stays at 0 stack spills); guard dp4a_sm61_supported with GGML_CUDA_CC_IS_NVIDIA(cc) && !bias_indexed && !kv_rows; update B=3..8 crossover for #31234 native quantized fattn-tile (routing dense D=128 B>=3 and D=256 long-KV B>=5 to quantized fattn-tile while keeping B=1..2, sparse QSA B=1..8, and D=256 B=3..4 on dp4a_sm61).
 ---
- ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh | 419 +++++++++++++++++++++++++
+ ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh | 423 +++++++++++++++++++++++++
  ggml/src/ggml-cuda/fattn-vec.cuh       |  59 ++++
  ggml/src/ggml-cuda/fattn.cu            |  78 ++++-
- 3 files changed, 550 insertions(+), 6 deletions(-)
+ 3 files changed, 554 insertions(+), 6 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
 
 diff --git a/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh b/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
 new file mode 100644
-index 00000000..64cf7d5c
+index 000000000..1bed611bd
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-dp4a-sm61.cuh
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,423 @@
 +#pragma once
 +
 +#include "common-arch.cuh"
@@ -104,7 +104,7 @@ index 00000000..64cf7d5c
 +                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
 +                            const int32_t s31,  const int64_t s32,  const int64_t s33,
 +        const fattn_bias_indexed bias) {
-+#if defined(FLASH_ATTN_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DP4A
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(FLASH_ATTN_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DP4A
 +    GGML_UNUSED_VARS(KV_rows_ptr, ne00, ne03, ne10, ne13, ne31, bias);
 +
 +    static_assert(D == 128 || D == 256, "dp4a sm_61 FA requires D in {128, 256}");
@@ -407,7 +407,11 @@ index 00000000..64cf7d5c
 +              s21,  s22,  s23,
 +              ne31, ne32, ne33,
 +              s31,  s32,  s33, bias);
++#if defined(GGML_USE_HIP)
++    __builtin_trap();
++#else
 +    NO_DEVICE_CODE;
++#endif
 +#endif
 +}
 +
@@ -440,7 +444,7 @@ index 00000000..64cf7d5c
 +    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, WARP_SIZE, false, false, false, use_sparse);
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
-index e39c625e..4bbf575c 100644
+index e39c625e4..4bbf575c2 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
 @@ -4,6 +4,7 @@
@@ -517,7 +521,7 @@ index e39c625e..4bbf575c 100644
          constexpr int cols_per_block = 1;
          if (logit_softcap == 0.0f) {
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 2460f385..e95f54eb 100644
+index 2460f385d..e95f54eb7 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -311,9 +311,34 @@ static void launch_mask_to_sparse_indices(

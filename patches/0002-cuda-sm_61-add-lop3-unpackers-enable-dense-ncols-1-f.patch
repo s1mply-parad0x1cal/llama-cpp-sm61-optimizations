@@ -1,4 +1,4 @@
-From 7e4eacd4c0d83f3d30755c3c15dee3ee487385b4 Mon Sep 17 00:00:00 2001
+From dbe108a821cf2a222859b31b7a8735b6c5739c81 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
 Date: Wed, 23 Dec 2026 11:05:31 -0500
 Subject: [PATCH 2/3] cuda(sm_61): add lop3 unpackers, enable dense ncols=1
@@ -11,13 +11,13 @@ v4 rebase onto 868803eb:
 ---
  ggml/src/ggml-cuda/fusion.cu     |   5 +-
  ggml/src/ggml-cuda/lop3-sm61.cuh | 197 +++++++++
- ggml/src/ggml-cuda/mmq-few.cu    | 659 +++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq-few.cu    | 669 +++++++++++++++++++++++++++++++
  ggml/src/ggml-cuda/vecdotq.cuh   |   8 +
- 4 files changed, 867 insertions(+), 2 deletions(-)
+ 4 files changed, 877 insertions(+), 2 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/lop3-sm61.cuh
 
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index b9502f3c..b0643503 100644
+index b9502f3c8..b06435035 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -167,8 +167,9 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
@@ -34,7 +34,7 @@ index b9502f3c..b0643503 100644
      //we only support fusion for ncols_dst = 1
 diff --git a/ggml/src/ggml-cuda/lop3-sm61.cuh b/ggml/src/ggml-cuda/lop3-sm61.cuh
 new file mode 100644
-index 00000000..1a5ba70f
+index 000000000..e20837d3e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/lop3-sm61.cuh
 @@ -0,0 +1,197 @@
@@ -68,7 +68,7 @@ index 00000000..1a5ba70f
 +template <uint8_t lut>
 +static __device__ __forceinline__ uint32_t lop3_b32(
 +        const uint32_t a, const uint32_t b, const uint32_t c) {
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
 +    uint32_t d;
 +    asm("lop3.b32 %0, %1, %2, %3, %4;" : "=r"(d) : "r"(a), "r"(b), "r"(c), "n"(int(lut)));
 +    return d;
@@ -83,7 +83,7 @@ index 00000000..1a5ba70f
 +    if constexpr (consteval_only) {
 +        return eval_lop3(a, b, c, lut);
 +    } else {
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
 +        return lop3_b32<lut>(a, b, c);
 +#else
 +        return eval_lop3(a, b, c, lut);
@@ -236,7 +236,7 @@ index 00000000..1a5ba70f
 +
 +} // namespace ggml_cuda_sm61
 diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
-index edbe7db9..adb77a74 100644
+index edbe7db99..4b7a106f7 100644
 --- a/ggml/src/ggml-cuda/mmq-few.cu
 +++ b/ggml/src/ggml-cuda/mmq-few.cu
 @@ -3,6 +3,7 @@
@@ -263,7 +263,7 @@ index edbe7db9..adb77a74 100644
          case GGML_TYPE_IQ3_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ3_S>();
          case GGML_TYPE_IQ4_NL:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_NL>();
          case GGML_TYPE_IQ4_XS:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_XS>();
-@@ -1510,6 +1513,631 @@ static bool mmq_few_use_fp4(const ggml_type type, const ggml_prec prec_requested
+@@ -1510,6 +1513,641 @@ static bool mmq_few_use_fp4(const ggml_type type, const ggml_prec prec_requested
      return ggml_cuda_mmq_get_prec_src1(type, prec_requested == GGML_PREC_UNDEFINED ? GGML_PREC_Q8 : prec_requested, cc) == GGML_PREC_Q4;
  }
  
@@ -695,6 +695,7 @@ index edbe7db9..adb77a74 100644
 +    static_assert(mmq_few_dp4a_supported(type), "unsupported type for Pascal dp4a few-row MMQ");
 +    static_assert(max_ncols == 4 || max_ncols == 8, "max_ncols must be 4 or 8");
 +
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DP4A
 +    constexpr int nwarps    = MMQ_FEW_NWARPS;
 +    constexpr int warp_size = WARP_SIZE;
 +    constexpr int unit_size = mmq_few_unit_size(type);
@@ -812,6 +813,15 @@ index edbe7db9..adb77a74 100644
 +            }
 +        }
 +    }
++#else
++    GGML_UNUSED_VARS(x, y_ptr, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
++        channel_ratio, stride_channel_x, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_dst);
++#if defined(GGML_USE_HIP)
++    __builtin_trap();
++#else
++    NO_DEVICE_CODE;
++#endif
++#endif
 +}
 +
 +template <ggml_type type, int max_ncols>
@@ -895,7 +905,7 @@ index edbe7db9..adb77a74 100644
  void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
          const ggml_cuda_mm_fusion_args_host * fusion) {
      GGML_TENSOR_BINARY_OP_LOCALS;
-@@ -1526,6 +2154,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1526,6 +2164,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
          ggml_cuda_mul_mat_q_few_wmma(ctx, src0, src1, dst);
          return;
      }
@@ -907,7 +917,7 @@ index edbe7db9..adb77a74 100644
  
      // fusion: only the scale of an NVFP4 or F8_E4M3 src0
      const ggml_tensor * x_scale = fusion ? fusion->x_scale : nullptr;
-@@ -1642,6 +2275,23 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
+@@ -1642,6 +2285,23 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
      if (mmq_few_use_wmma(cc)) {
          return has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K ? 0 : mmq_few_wmma_ncols_range(type, cc).x;
      }
@@ -931,7 +941,7 @@ index edbe7db9..adb77a74 100644
  
      // NVIDIA Ampere to Blackwell
      if (!ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
-@@ -1746,6 +2396,15 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+@@ -1746,6 +2406,15 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
          const int x_alignment = mmq_few_unaligned(src0->type, 1) ? 2 : 16;
          return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
      }
@@ -948,7 +958,7 @@ index edbe7db9..adb77a74 100644
      const int ncg          = ids ? 1 : mmq_few_ncg(ncols);
      const int nmt          = ids ? 1 : mmq_few_nmt(src0->type, ncg, src0->ne[1], fp4);
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index d676288e..88473f93 100644
+index d676288e2..a3f9c49ea 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
 @@ -3,6 +3,7 @@
@@ -963,7 +973,7 @@ index d676288e..88473f93 100644
  
  #pragma unroll
      for (int i = 0; i < QR5_K; ++i) {
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
 +        const int v0i = static_cast<int>(ggml_cuda_sm61::lop3_and_or<0x0F0F0F0Fu>(
 +            uint32_t(vl[0]) >> (4*i), ((uint32_t(vh[0]) >> i) << 4) & 0x10101010u));
 +        const int v1i = static_cast<int>(ggml_cuda_sm61::lop3_and_or<0x0F0F0F0Fu>(

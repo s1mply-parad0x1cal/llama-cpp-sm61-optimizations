@@ -1,7 +1,7 @@
-# v4 Forward-Compatibility Rebase & Architectural Re-Tuning (`ee46715 -> 868803eb`, `v4 dee7127`)
+# v4 Forward-Compatibility Rebase & Architectural Re-Tuning (`ee46715 -> 868803eb`, `v4 81b49b9`)
 
 - **Base Commit:** Upstream `llama.cpp` `868803eb50d0c014f8c68a6ab94a877e90920416` (`2026-12-23`, `+716` commits after `ee46715`)
-- **Current v4 Patch Stack:** `3ae778a`, `7e4eacd`, `dee7127` (`10` files under `ggml/src/ggml-cuda/`, `+1,475 / -9` lines)
+- **Current v4 Patch Stack:** `0f61dae`, `dbe108a`, `81b49b9` (`10` files under `ggml/src/ggml-cuda/`, `+1,489 / -9` lines)
 - **Superseded Stack:** `v3` (`935c77e`, `2d14824`, `e5e44bf` on `ee46715` — historical dataset preserved in [`v3_p40_moe_qsa_rectification.md`](./v3_p40_moe_qsa_rectification.md))
 - **Test Bench:** NVIDIA GeForce GTX 1070 FE (`GP104`, `sm_61`, `8,107 MiB` usable GDDR5 @ `256 GB/s`, `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0`, isolated `< 64 MiB` idle VRAM, `< 55 °C` block starts, `<= 71 °C` peak, CUDA `12.9`, Driver `580.196.07`)
 - **Evaluated Configurations:** Stock community CMake flags (`nommq`: `-DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FA=ON -DGGML_VULKAN=OFF -DGGML_NATIVE=OFF`) and MMQ-forced (`mmq`: adding `-DGGML_CUDA_FORCE_MMQ=ON`)
@@ -12,17 +12,18 @@
 
 Between `ee46715` and `868803eb` (`+716` commits), upstream refactored `ggml/src/ggml-cuda/` across five subsystems and shifted two Pascal kernel crossover boundaries uncovered during Gate 1 (`cuobjdump`) and Gate 3 (`sm61_microbench` + `llama-bench`):
 
-| Subsystem / Upstream PR | Upstream Change (`ee46715 -> 868803eb`) | `v4` Port & Hardware Re-Tuning (`dee7127`) | Verified Effect (`GP104`) |
+| Subsystem / Upstream PR | Upstream Change (`ee46715 -> 868803eb`) | `v4` Port & Hardware Re-Tuning (`81b49b9`) | Verified Effect (`GP104`) |
 |---|---|---|---|
 | **Header Modularization** (`#34725` `ca230f75`, `#34513` `6b6061a6`) | `common.cuh` split into `common-{arch,context,launch,reduce,math,float,fastdiv}.cuh`; vector FA quant helpers moved into `fattn-vec-quant.cuh`; `unpack_scales_q3_K` moved into `quantize-unpack.cuh` | Updated includes in `fattn-dp4a-sm61.cuh`, `fattn-vec.cuh`, `lop3-sm61.cuh`, `mmq-few.cu`; ported `sm_61` `lop3` `unpack_scales_q3_K` into `quantize-unpack.cuh` | Clean `0`-warning Release builds across `nommq` and `mmq` |
 | **Sparse Mask Compaction** (`#32741` `9eb67f8f`) | `flash_attn_mask_to_sparse_indices` rewritten as `<ncols1, oob, aligned, nthreads>` (`nthreads in {256, 512, 1024}`) via `launch_mask_to_sparse_indices` | Extended `ncols1` to `{1, 2, 4, 8}`, capping `ncols1 in {2, 4}` at `nthreads = 512` (`128` regs/thread headroom on `sm_61` vs `64` at `1024` threads, eliminating `STACK:16` on `<4, false, false, 1024>`) | `0` new/increased spills across `7,242` kernels; `16K kpool=4` QSA hits **`3.10x..23.75x`** (`48/48` `verify_sparse` PASS) |
 | **Native Quantized `fattn-tile`** (`#31234` `fe1563f3`) | `ggml_cuda_flash_attn_ext_tile_can_use_quant` now reads `Q4_0/Q4_0` and `Q8_0/Q8_0` K/V directly in `flash_attn_tile` on Pascal without full-cache FP16 staging (`!use_sparse`) | Updated `dp4a_sm61_prefer_vec` in `fattn.cu`: kept `B = 1..2` (`1.23x..4.27x`), all sparse QSA `B = 1..8` (`3.10x..23.75x`), `!tile_quant` (`Q4_1`/mixed KV), and `D = 256` `B = 3..4` (`GQA <= 4` or short KV) on `dp4a_sm61`; routed dense `D = 128` `B >= 3` and `D = 256` long-KV `B >= 5` to `#31234` quantized `fattn-tile` | Eliminated all `82` dense `B = 3..8` crossover losses in `grid1` (`1.000x` exact `fattn-tile` parity at `B = 3..6`, `+30.1%..+32.9%` E2E at `B = 2`) |
 | **`BF16` / `MXFP4` `mmq-few` & `Q3_K` `MMVQ` Fusion** (`#33024` `77e37107`, `#34768` `fc811bad`) | `mmq-few.cu` allows `BF16` `dst` on `sm_80+` and reorganized `MXFP4`/`F8_E4M3` paths; pure `Q3_K` `ffn_gate + ffn_up` fusion increases `mul_mat_vec_q<Q3_K, 1>` from `REG:82` (`11` blk/SM) to `REG:86/92` (`10` blk/SM) | Required `dst->type == GGML_TYPE_F32` in `mmq_few_use_dp4a`; excluded `src0->type == GGML_TYPE_Q3_K` from `ggml_cuda_should_fuse_mul_mat_vec_q` on `sm_61` while preserving `Q4_K`/`Q5_K`/`Q6_K`/`IQ*` dense `ncols = 1` fusion | `Qwen3-8B-Q3_K_M` `tg128` recovered `-2.78% -> +0.77%` (`16K tg64` `+3.09% -> +5.72%`), while `Q4_K_M` `tg128` retains **`+6.16%`** and `B = 7..8` hits **`+11.6%..+24.7%`** |
 | **Unified MMA Layout in `dp4a` MMQ** (`#35431` `2cd6e67b`, `#35144` `ca6e2e46`) | Unified `mmq-load-tiles.cuh` SRAM tile layout shrank `mul_mat_q<Q4_K, 64>` from `~114` regs (`4` blk/SM) down to **`80` regs (`6` blk/SM)**, placing `Q4_K`/`Q3_K`/`Q5_K` right at the `80`-reg `6 -> 5` blk/SM cliff | Ported `IQ3_XXS`/`IQ3_S` `lop3` tile unpackers to unified layout and narrowed `use_y1_prefetch` in `mmq.cuh` strictly to `4`-block/SM kernels (`!fallback && ((Q6_K && J >= 40) || ((IQ3_XXS || TQ1_0) && J >= 64))`) | Restored `6` blk/SM on `Q4_K` `J = 64`, flipping `Q4_K_M` `pp512`/`pp2048` from `-2.78% / -2.64%` back to **`+0.17% / +0.11%`** (`+0.25% / +0.24%` on `Q3_K_M`) |
+| **Dual-Backend ROCm/HIP Coexistence** (`vendors/hip.h` `__CUDA_ARCH__ 1300`) | Unified `CUDA sm_61 + ROCm gfx1030` trees compile `ggml-cuda/` under `hipcc`, which defines `__CUDA_ARCH__ 1300` and previously emitted `90` dead Pascal scratch/`256`-VGPR spill entries (`mul_mat_q_few_dp4a` + `flash_attn_ext_dp4a_sm61`) | Added `!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)` guards across `lop3-sm61.cuh`, `fattn-dp4a-sm61.cuh`, `mmq-few.cu`, and `mmq.cuh` plus `#if defined(GGML_USE_HIP) __builtin_trap()` dead-stub bodies | `0` `sm_61` SASS diffs via `cuobjdump`; eliminated all `90` Pascal dead-stub scratch/spill entries in unified `libggml-hip.so` (`2,032 -> 1,942`) |
 
 ---
 
-## 2. Release Gates 1 & 2 Verification (`dee7127` vs `868803eb`)
+## 2. Release Gates 1 & 2 Verification (`81b49b9` vs `868803eb`)
 
 ### Gate 1 — Full-Library Register & Spill Audit (`cuobjdump --gpu-architecture sm_61 -res-usage`)
 Audited all `.cu.o` objects across both `nommq` (`base=7,088`, `v4=7,242` kernels) and `mmq` (`base=7,088`, `v4=7,242` kernels) builds against upstream `868803eb`:
@@ -46,9 +47,9 @@ Audited all `.cu.o` objects across both `nommq` (`base=7,088`, `v4=7,242` kernel
 
 ## 3. Gate 3 — Isolated Kernel Microbenchmarks (`sm61_microbench_v4`, `nommq`)
 
-Measured directly against `libggml-cuda.so` (`868803eb` vs `v4 dee7127`) across `741` total kernel cases (`p40_v3`: `105` cases `min = 0.994x`, `med = 3.282x`, **`max = 23.753x`**; `grid1`: `308` cases **`max = 4.268x`**; `grid2`: `200` cases `med = 1.173x`, **`max = 23.384x`**; `grid3`: `128` cases **`max = 1.507x`**):
+Measured directly against `libggml-cuda.so` (`868803eb` vs `v4 81b49b9`) across `741` total kernel cases (`p40_v3`: `105` cases `min = 0.994x`, `med = 3.282x`, **`max = 23.753x`**; `grid1`: `308` cases **`max = 4.268x`**; `grid2`: `200` cases `med = 1.173x`, **`max = 23.384x`**; `grid3`: `128` cases **`max = 1.507x`**):
 
-| Kernel / Workload Regime | Shape / Parameters | `868803eb` (`us`) | `v4 dee7127` (`us`) | Speedup |
+| Kernel / Workload Regime | Shape / Parameters | `868803eb` (`us`) | `v4 81b49b9` (`us`) | Speedup |
 |---|---|---:|---:|---:|
 | **`16K` `kpool=4` QSA (`GQA=16`)** | `D=256, Hq=32, Hkv=2, q8_0, B=2, n_kv_max=2048` (`rnd`) | `3,428.33` | **`144.33`** | **`23.753x`** |
 | **`16K` `kpool=4` QSA (`Flash-Next`)** | `D=256, Hq=24, Hkv=2, q8_0, B=1 / B=2` (`s32`) | `714.67` / `1,798.00` | **`95.33` / `125.50`** | **`7.497x` / `14.327x`** |
@@ -106,5 +107,5 @@ Block thermals: `Qwen3-8B-Q3_K_M` `base 43->70 °C` vs `v4 46->71 °C`; `Qwen3-8
 
 ## 5. Gate 4 — Clean Patch Export Verification
 
-- **Per-commit `git format-patch` series:** [`0001..0003`](../patches/) (`3ae778a`, `7e4eacd`, `dee7127`) — `git -C worktrees/base-868803eb apply --check` **passed cleanly (`exit 0`, zero warnings)**.
-- **Combined single-diff patch:** [`combined-sm61-868803eb-to-dee7127.patch`](../patches/combined-sm61-868803eb-to-dee7127.patch) — `git -C worktrees/base-868803eb apply --check` **passed cleanly (`exit 0`, zero warnings)**.
+- **Per-commit `git format-patch` series:** [`0001..0003`](../patches/) (`0f61dae`, `dbe108a`, `81b49b9`) — `git -C worktrees/base-868803eb apply --check` **passed cleanly (`exit 0`, zero warnings)**.
+- **Combined single-diff patch:** [`combined-sm61-868803eb-to-81b49b9.patch`](../patches/combined-sm61-868803eb-to-81b49b9.patch) — `git -C worktrees/base-868803eb apply --check` **passed cleanly (`exit 0`, zero warnings)**.

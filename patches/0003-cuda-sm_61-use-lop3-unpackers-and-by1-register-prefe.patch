@@ -1,4 +1,4 @@
-From dee7127550a1a3a27fd5c52486f6c6f2cda9a31d Mon Sep 17 00:00:00 2001
+From 81b49b9f5aa7147ea68958c8b30d6d60cd8a02b5 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <kenoperry@gmail.com>
 Date: Wed, 23 Dec 2026 11:05:31 -0500
 Subject: [PATCH 3/3] cuda(sm_61): use lop3 unpackers and by1 register prefetch
@@ -14,7 +14,7 @@ v4 rebase onto 868803eb:
  3 files changed, 58 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
-index 30f0850b..7a57b4ea 100644
+index 30f0850b5..c7a1f53b9 100644
 --- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 +++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 @@ -5,6 +5,7 @@
@@ -29,7 +29,7 @@ index 30f0850b..7a57b4ea 100644
  #pragma unroll
          for (int l = 0; l < QR3_XXS; ++l) {
              const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
 +            const uint32_t signs8 = ggml_cuda_sm61::sm61_iq3xxs_signs8(aux32 >> (7*l));
 +
 +            const int grid_l = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, signs8);
@@ -50,7 +50,7 @@ index 30f0850b..7a57b4ea 100644
                  iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
                  iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
  
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
 +            const uint32_t sp = signs_packed_8[l];
 +            const int grid_l = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.x, sp);
 +            const int grid_h = ggml_cuda_sm61::sm61_negate_pos_s8x4_nibble(grid_pos.y, sp >> 4);
@@ -65,7 +65,7 @@ index 30f0850b..7a57b4ea 100644
              x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;
              x_qs[i*sram_stride + 8*kqsx + (2*l+1)] = grid_h;
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index 9ab2cec0..26fba9e5 100644
+index 9ab2cec09..cf6937ab3 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
 @@ -264,13 +264,18 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
@@ -92,7 +92,7 @@ index 9ab2cec0..26fba9e5 100644
  
          __syncthreads();
  
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
 +        int y1_reg[use_y1_prefetch ? y1_regs_n : 1];
 +        if constexpr (use_y1_prefetch) {
 +            const int * by1 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
@@ -108,7 +108,7 @@ index 9ab2cec0..26fba9e5 100644
  
          __syncthreads();
  
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
 +        if constexpr (use_y1_prefetch) {
 +#pragma unroll
 +            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nthreads_y) {
@@ -138,7 +138,7 @@ index 9ab2cec0..26fba9e5 100644
          __syncthreads();
  
 diff --git a/ggml/src/ggml-cuda/quantize-unpack.cuh b/ggml/src/ggml-cuda/quantize-unpack.cuh
-index b71851b4..ce0f78c3 100644
+index b71851b43..a78495be7 100644
 --- a/ggml/src/ggml-cuda/quantize-unpack.cuh
 +++ b/ggml/src/ggml-cuda/quantize-unpack.cuh
 @@ -1,6 +1,7 @@
@@ -153,7 +153,7 @@ index b71851b4..ce0f78c3 100644
  
  // The 6-bit scales 4*ksc .. 4*ksc + 3 of a q3_K block, minus 32, as int8.
  static __device__ __forceinline__ int unpack_scales_q3_K(const uint8_t * scales, const int ksc) {
-+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
 +    const uint32_t sc_low  = static_cast<uint32_t>(get_int_b2(scales, ksc % 2)) >> (4 * (ksc / 2));
 +    const uint32_t sc_high = (static_cast<uint32_t>(get_int_b2(scales, 2)) >> (2 * ksc)) << 4;
 +    return ggml_cuda_sm61::sm61_q6_k_s8x4(sc_low, sc_high);
