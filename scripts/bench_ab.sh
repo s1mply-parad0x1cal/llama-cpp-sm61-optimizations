@@ -168,11 +168,27 @@ run_server_mtp() {
         --chat-template-kwargs '{"enable_thinking":false}' \
         >"$log_file" 2>&1 &
     local srv_pid=$!
-    trap "kill $srv_pid 2>/dev/null || true; wait $srv_pid 2>/dev/null || true" RETURN
+    stop_bg_procs() {
+        if kill -0 "$srv_pid" 2>/dev/null; then
+            kill -TERM "$srv_pid" 2>/dev/null || true
+            for _ in $(seq 1 50); do
+                kill -0 "$srv_pid" 2>/dev/null || break
+                sleep 0.1
+            done
+            kill -KILL "$srv_pid" 2>/dev/null || true
+        fi
+        wait "$srv_pid" 2>/dev/null || true
+    }
+    trap stop_bg_procs RETURN
 
     for _ in $(seq 1 120); do
         if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
             break
+        fi
+        if ! kill -0 "$srv_pid" 2>/dev/null; then
+            echo "ERROR: llama-server exited prematurely (see $log_file)" >&2
+            tail -n 30 "$log_file" >&2 || true
+            exit 1
         fi
         sleep 0.5
     done
@@ -259,10 +275,28 @@ with open(out_path, "w") as f:
     json.dump(out_obj, f, indent=2)
 PYEOF
 
-    kill "$srv_pid" 2>/dev/null || true
-    wait "$srv_pid" 2>/dev/null || true
+    stop_bg_procs
     trap - RETURN
     sleep 1
+}
+
+# Write raw llama-bench JSONL to disk atomically per invocation so parser errors
+# never discard completed GPU captures.
+run_bench_capture() {
+    local out_file="$1"
+    shift
+    local tmp_out
+    tmp_out=$(mktemp "${out_file}.XXXXXX")
+    if "$BUILD_DIR/bin/llama-bench" "$@" > "$tmp_out"; then
+        cat "$tmp_out" >> "$out_file"
+        rm -f "$tmp_out"
+    else
+        local rc=$?
+        echo "ERROR: llama-bench failed (rc=$rc); preserving partial capture at $tmp_out" >&2
+        cat "$tmp_out" >> "$out_file" || true
+        rm -f "$tmp_out"
+        return "$rc"
+    fi
 }
 
 for spec in $MODEL_FILTER; do
@@ -287,22 +321,45 @@ for spec in $MODEL_FILTER; do
     rm -f "$BENCH_OUT"
 
     # 1) Prefill + Decode Q8_0 KV (d=0)
-    "$BUILD_DIR/bin/llama-bench" \
+    run_bench_capture "$BENCH_OUT" \
         -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg "$CUDA_DEV" -ngl 99 -fa 1 -lm none \
-        -t "$THREADS" -p 512,2048 -n 128 -ctk q8_0 -ctv q8_0 -r "$RUN_REPS" -o jsonl >> "$BENCH_OUT"
+        -t "$THREADS" -p 512,2048 -n 128 -ctk q8_0 -ctv q8_0 -r "$RUN_REPS" -o jsonl
 
     # 2) Consolidated microbatches + filled-context decode (reuses llama-bench cstate KV depth cache; avoids reload)
     if [ "$MODE" = "full" ]; then
-        "$BUILD_DIR/bin/llama-bench" \
+        run_bench_capture "$BENCH_OUT" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg "$CUDA_DEV" -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 1,2,3,4,8 -ub 8 -b 8 -n 64 -d 2048,8192,16384 -ctk q8_0 -ctv q8_0 -r "$RUN_REPS" -o jsonl >> "$BENCH_OUT"
-        "$BUILD_DIR/bin/llama-bench" \
+            -t "$THREADS" -p 1,2,3,4,8 -ub 8 -b 8 -n 64 -d 2048,8192,16384 -ctk q8_0 -ctv q8_0 -r "$RUN_REPS" -o jsonl
+        run_bench_capture "$BENCH_OUT" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg "$CUDA_DEV" -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 1,3,4 -ub 8 -b 8 -n 64 -d 2048,8192 -ctk q4_0 -ctv q4_0 -r "$RUN_REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 1,3,4 -ub 8 -b 8 -n 64 -d 2048,8192 -ctk q4_0 -ctv q4_0 -r "$RUN_REPS" -o jsonl
     else
-        "$BUILD_DIR/bin/llama-bench" \
+        run_bench_capture "$BENCH_OUT" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg "$CUDA_DEV" -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 1,3,4 -ub 8 -b 8 -n 64 -d 2048,8192 -ctk q8_0 -ctv q8_0 -r "$RUN_REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 1,3,4 -ub 8 -b 8 -n 64 -d 2048,8192 -ctk q8_0 -ctv q8_0 -r "$RUN_REPS" -o jsonl
+    fi
+
+    # Non-destructive decoupled JSONL check (never modifies raw $BENCH_OUT)
+    if ! python3 - "$BENCH_OUT" <<'PY'
+import json, sys
+p = sys.argv[1]
+ok = bad = 0
+for ln in open(p, errors="replace"):
+    s = ln.strip()
+    if not s:
+        continue
+    try:
+        json.loads(s)
+        ok += 1
+    except json.JSONDecodeError:
+        bad += 1
+if bad or ok == 0:
+    print(f"WARNING: {p} has {ok} valid / {bad} non-JSON lines (raw capture preserved).", file=sys.stderr)
+    sys.exit(1)
+print(f"  [JSONL] {p}: {ok} valid rows")
+PY
+    then
+        echo "WARNING: Post-capture validation flagged $BENCH_OUT; raw capture kept intact." >&2
     fi
 
     if should_run_mtp "$MPATH"; then
@@ -317,3 +374,4 @@ for spec in $MODEL_FILTER; do
 done
 
 echo "Completed benchmark suite [$TAG] -> $OUT_DIR"
+echo "Parse separately: \"$ROOT/scripts/parse_results.py\" <base_tag> \"$TAG\""
