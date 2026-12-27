@@ -275,37 +275,34 @@ for spec in $MODEL_FILTER; do
 
     echo "=== Running llama-bench [$TAG] on $MKEY ($MODE) ==="
     ensure_gpu_idle
-    REPS=5
-    if [ "$MODE" = "quick" ]; then
-        REPS=3
+    if [ -n "${REPS:-}" ]; then
+        RUN_REPS="$REPS"
+    elif [ "$MODE" = "quick" ]; then
+        RUN_REPS=3
+    else
+        RUN_REPS=5
     fi
 
     BENCH_OUT="$OUT_DIR/${MKEY}_bench.jsonl"
     rm -f "$BENCH_OUT"
 
-    # 1) Prefill + Decode Q8_0 KV
+    # 1) Prefill + Decode Q8_0 KV (d=0)
     "$BUILD_DIR/bin/llama-bench" \
         -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg "$CUDA_DEV" -ngl 99 -fa 1 -lm none \
-        -t "$THREADS" -p 512,2048 -n 128 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+        -t "$THREADS" -p 512,2048 -n 128 -ctk q8_0 -ctv q8_0 -r "$RUN_REPS" -o jsonl >> "$BENCH_OUT"
 
-    # 2) Isolated microbatches B=1,2,3,4,8 and long-context decode at d=2048,8192,16384
+    # 2) Consolidated microbatches + filled-context decode (reuses llama-bench cstate KV depth cache; avoids reload)
     if [ "$MODE" = "full" ]; then
         "$BUILD_DIR/bin/llama-bench" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg "$CUDA_DEV" -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 1,2,3,4,8 -ub 8 -b 8 -n 0 -d 2048,8192,16384 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 1,2,3,4,8 -ub 8 -b 8 -n 64 -d 2048,8192,16384 -ctk q8_0 -ctv q8_0 -r "$RUN_REPS" -o jsonl >> "$BENCH_OUT"
         "$BUILD_DIR/bin/llama-bench" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg "$CUDA_DEV" -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 0 -n 64 -d 2048,8192,16384 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
-        "$BUILD_DIR/bin/llama-bench" \
-            -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg "$CUDA_DEV" -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 1,3,4 -ub 8 -b 8 -n 64 -d 2048,8192 -ctk q4_0 -ctv q4_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 1,3,4 -ub 8 -b 8 -n 64 -d 2048,8192 -ctk q4_0 -ctv q4_0 -r "$RUN_REPS" -o jsonl >> "$BENCH_OUT"
     else
         "$BUILD_DIR/bin/llama-bench" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg "$CUDA_DEV" -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 1,3,4 -ub 8 -b 8 -n 0 -d 2048,8192 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
-        "$BUILD_DIR/bin/llama-bench" \
-            -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg "$CUDA_DEV" -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 0 -n 64 -d 8192 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 1,3,4 -ub 8 -b 8 -n 64 -d 2048,8192 -ctk q8_0 -ctv q8_0 -r "$RUN_REPS" -o jsonl >> "$BENCH_OUT"
     fi
 
     if should_run_mtp "$MPATH"; then
