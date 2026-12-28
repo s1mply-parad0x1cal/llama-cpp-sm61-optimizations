@@ -192,8 +192,44 @@ def test_check_patches_fails_when_first_patch_fails_and_second_succeeds() -> Non
         assert res.returncode != 0 and "Sequential composition failed" in res.stderr, res.stdout + res.stderr
 
 
+def test_verify_fast_cuda_dev_remaps_to_cuda0() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        bdir = t / "bin"
+        bdir.mkdir()
+        log = t / "calls.log"
+        obj = t / "mmvq.cu.o"
+        obj.write_bytes(b"")
+        _mk_exec(bdir / "ninja", "#!/usr/bin/env bash\nexit 0\n")
+        _mk_exec(
+            bdir / "cuobjdump",
+            '#!/usr/bin/env bash\nprintf "Function : _Z4kernv\\n  REG:32 STACK:0\\n"\n',
+        )
+        _mk_exec(
+            bdir / "test-backend-ops",
+            f'#!/usr/bin/env bash\necho "CVD=$CUDA_VISIBLE_DEVICES $*" >> "{log}"\n',
+        )
+        env = dict(
+            os.environ,
+            PATH=f"{bdir}:{os.environ['PATH']}",
+            CUOBJDUMP=str(bdir / "cuobjdump"),
+            CUDA_DEV="1",
+        )
+        env.pop("DEVICE_NAME", None)
+        res = subprocess.run(
+            [str(SCRIPTS / "verify_fast.sh"), td, obj.name, "MUL_MAT", str(obj)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        line = log.read_text().strip()
+        assert line == "CVD=1 test -b CUDA0 -o MUL_MAT", line
+
+
 if __name__ == "__main__":
     test_verify_fast_relinks_and_audits_all()
+    test_verify_fast_cuda_dev_remaps_to_cuda0()
     test_dump_telemetry_rejects_zero_kernels()
     test_dump_telemetry_propagates_cuobjdump_failure()
     test_check_patches_sequential_conflict_and_relative_dir()

@@ -14,7 +14,8 @@ TU_OBJ="${4:-$BUILD_DIR/$TU_TARGET}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CUDA_DEV="${CUDA_DEV:-0}"
-DEVICE_NAME="${DEVICE_NAME:-CUDA${CUDA_DEV}}"
+# Masking CUDA_VISIBLE_DEVICES to a single ordinal remaps that GPU to logical CUDA0.
+DEVICE_NAME="${DEVICE_NAME:-CUDA0}"
 RELINK_TARGETS="${RELINK_TARGETS:-ggml-cuda test-backend-ops}"
 AUDIT_OUT_DIR="${AUDIT_OUT_DIR:-$BUILD_DIR/verify_fast}"
 DRY_RUN="${DRY_RUN:-0}"
