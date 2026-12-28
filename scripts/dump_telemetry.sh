@@ -2,8 +2,8 @@
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
-    echo "Usage: $0 <path/to/libggml-cuda.so|llama-bench|file.cu.o> [output_file | more_objs...]" >&2
-    echo "       $0 [--filter REGEX] [-o output_file] <target1> [target2...]" >&2
+    echo "Usage: $0 [--all] [--filter REGEX] [-o output_file] <target1> [target2...]" >&2
+    echo "       $0 <path/to/libggml-cuda.so|llama-bench|file.cu.o> [output_file | more_objs...]" >&2
     exit 1
 fi
 
@@ -18,6 +18,10 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || { echo "ERROR: Missing value for $1" >&2; exit 1; }
             OUT_FILE="$2"
             shift 2
+            ;;
+        --all)
+            FILTER_REGEX=".*"
+            shift
             ;;
         --filter)
             [ $# -ge 2 ] || { echo "ERROR: Missing value for --filter" >&2; exit 1; }
@@ -66,20 +70,39 @@ done
 
 run_dump() {
     local target
+    local total_fns=0
+    local out
     for target in "${TARGETS[@]}"; do
-        "$CUOBJDUMP" --gpu-architecture sm_61 -res-usage "$target" | awk -v fre="$FILTER_REGEX" '
+        out=$("$CUOBJDUMP" --gpu-architecture sm_61 -res-usage "$target" | awk -v fre="$FILTER_REGEX" '
         /Function / {
             show = ($0 ~ fre)
         }
         show { print }
-        '
+        ')
+        if [ -n "$out" ]; then
+            printf '%s\n' "$out"
+            local n_fn
+            n_fn=$(printf '%s\n' "$out" | grep -c 'Function ' || true)
+            total_fns=$((total_fns + n_fn))
+        fi
     done
+    if [ "$total_fns" -eq 0 ]; then
+        echo "ERROR: Zero kernels matched telemetry filter '$FILTER_REGEX' in: ${TARGETS[*]}" >&2
+        return 1
+    fi
 }
 
 if [ -n "$OUT_FILE" ]; then
     mkdir -p "$(dirname "$OUT_FILE")"
-    run_dump > "$OUT_FILE"
-    echo "Wrote telemetry to $OUT_FILE ($(wc -l < "$OUT_FILE") lines)"
+    tmp_out=$(mktemp "${OUT_FILE}.XXXXXX")
+    if run_dump > "$tmp_out"; then
+        mv -f "$tmp_out" "$OUT_FILE"
+        echo "Wrote telemetry to $OUT_FILE ($(wc -l < "$OUT_FILE") lines)"
+    else
+        rc=$?
+        rm -f "$tmp_out"
+        exit "$rc"
+    fi
 else
     run_dump
 fi

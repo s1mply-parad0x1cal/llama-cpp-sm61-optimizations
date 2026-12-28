@@ -15,6 +15,7 @@ TU_OBJ="${4:-$BUILD_DIR/$TU_TARGET}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CUDA_DEV="${CUDA_DEV:-0}"
 DEVICE_NAME="${DEVICE_NAME:-CUDA${CUDA_DEV}}"
+RELINK_TARGETS="${RELINK_TARGETS:-ggml-cuda test-backend-ops}"
 AUDIT_OUT_DIR="${AUDIT_OUT_DIR:-$BUILD_DIR/verify_fast}"
 DRY_RUN="${DRY_RUN:-0}"
 SKIP_OPS="${SKIP_OPS:-0}"
@@ -22,23 +23,30 @@ SKIP_OPS="${SKIP_OPS:-0}"
 mkdir -p "$AUDIT_OUT_DIR"
 
 if [ "$DRY_RUN" = "1" ]; then
-    echo "[dry-run] Stage 1: ninja -C '$BUILD_DIR' '$TU_TARGET'"
-    echo "[dry-run] Stage 2: '$SCRIPT_DIR/dump_telemetry.sh' -o '$AUDIT_OUT_DIR/res_usage.txt' '$TU_OBJ'"
+    echo "[dry-run] Stage 1/4: ninja -C '$BUILD_DIR' '$TU_TARGET'"
+    echo "[dry-run] Stage 2/4: '$SCRIPT_DIR/dump_telemetry.sh' --all -o '$AUDIT_OUT_DIR/res_usage.txt' '$TU_OBJ'"
     if [ "$SKIP_OPS" != "1" ]; then
-        echo "[dry-run] Stage 3: CUDA_VISIBLE_DEVICES='$CUDA_DEV' '$BUILD_DIR/bin/test-backend-ops' test -b '$DEVICE_NAME' -o '$OPS'"
+        echo "[dry-run] Stage 3/4: ninja -C '$BUILD_DIR' $RELINK_TARGETS"
+        echo "[dry-run] Stage 4/4: CUDA_VISIBLE_DEVICES='$CUDA_DEV' '$BUILD_DIR/bin/test-backend-ops' test -b '$DEVICE_NAME' -o '$OPS'"
     fi
     exit 0
 fi
 
-echo "=== Stage 1/3: Incremental compile ($TU_TARGET) ==="
+echo "=== Stage 1/4: Incremental compile ($TU_TARGET) ==="
 ninja -C "$BUILD_DIR" "$TU_TARGET"
 
-echo "=== Stage 2/3: Incremental sm_61 spill audit ($TU_OBJ) ==="
+echo "=== Stage 2/4: Incremental sm_61 spill audit (all kernels in $TU_OBJ) ==="
 if [ ! -f "$TU_OBJ" ]; then
     echo "ERROR: Object file not found after build: $TU_OBJ (pass 4th arg tu_obj_override)." >&2
     exit 1
 fi
-"$SCRIPT_DIR/dump_telemetry.sh" -o "$AUDIT_OUT_DIR/res_usage.txt" "$TU_OBJ"
+"$SCRIPT_DIR/dump_telemetry.sh" --all -o "$AUDIT_OUT_DIR/res_usage.txt" "$TU_OBJ"
+
+fn_count=$(grep -c 'Function ' "$AUDIT_OUT_DIR/res_usage.txt" || true)
+if [ "$fn_count" -eq 0 ]; then
+    echo "ERROR: Telemetry parsed 0 kernels from $TU_OBJ ($AUDIT_OUT_DIR/res_usage.txt)." >&2
+    exit 1
+fi
 
 if grep -qE 'STACK:[1-9]|[1-9][0-9]* bytes spill' "$AUDIT_OUT_DIR/res_usage.txt"; then
     echo "ERROR: Spill/stack usage detected in $AUDIT_OUT_DIR/res_usage.txt:" >&2
@@ -47,11 +55,15 @@ if grep -qE 'STACK:[1-9]|[1-9][0-9]* bytes spill' "$AUDIT_OUT_DIR/res_usage.txt"
 fi
 
 if [ "$SKIP_OPS" = "1" ]; then
-    echo "=== Stage 3/3: Skipped (SKIP_OPS=1) ==="
+    echo "=== Stages 3–4/4: Skipped (SKIP_OPS=1) ==="
     exit 0
 fi
 
-echo "=== Stage 3/3: Single-call test-backend-ops (-o $OPS) ==="
+echo "=== Stage 3/4: Relink backend & test target ($RELINK_TARGETS) ==="
+read -ra _relink_arr <<< "$RELINK_TARGETS"
+ninja -C "$BUILD_DIR" "${_relink_arr[@]}"
+
+echo "=== Stage 4/4: Single-call test-backend-ops (-o $OPS) ==="
 if [ -n "${LLAMA_SWAP_URL:-}" ]; then
     running=$(curl -sf --max-time 5 "${LLAMA_SWAP_URL%/}/running" || true)
     running_compact=$(printf '%s' "$running" | tr -d ' \t\r\n')
