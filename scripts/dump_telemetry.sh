@@ -72,13 +72,19 @@ run_dump() {
     local target
     local total_fns=0
     local out
+    local rc
     for target in "${TARGETS[@]}"; do
+        rc=0
         out=$("$CUOBJDUMP" --gpu-architecture sm_61 -res-usage "$target" | awk -v fre="$FILTER_REGEX" '
         /Function / {
             show = ($0 ~ fre)
         }
         show { print }
-        ')
+        ') || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            echo "ERROR: cuobjdump pipeline failed (rc=$rc) on: $target" >&2
+            return "$rc"
+        fi
         if [ -n "$out" ]; then
             printf '%s\n' "$out"
             local n_fn

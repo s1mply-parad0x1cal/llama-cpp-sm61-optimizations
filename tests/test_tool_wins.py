@@ -130,8 +130,72 @@ def test_check_patches_sequential_conflict_and_relative_dir() -> None:
         assert subprocess.check_output(["git", "-C", str(repo), "status", "--short"], text=True) == ""
 
 
+def test_dump_telemetry_propagates_cuobjdump_failure() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        bdir = t / "bin"
+        bdir.mkdir()
+        obj = t / "partial.cu.o"
+        obj.write_bytes(b"")
+        _mk_exec(
+            bdir / "cuobjdump",
+            '#!/usr/bin/env bash\n'
+            'printf "Function : _Z9mul_mat_qv\\n  REG:64 STACK:0\\n"\n'
+            'exit 1\n',
+        )
+        env = dict(os.environ, CUOBJDUMP=str(bdir / "cuobjdump"))
+        p_stdout = subprocess.run(
+            [str(SCRIPTS / "dump_telemetry.sh"), "--all", str(obj)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert p_stdout.returncode != 0 and "cuobjdump pipeline failed" in p_stdout.stderr, p_stdout.stdout + p_stdout.stderr
+        out_file = t / "out.txt"
+        p_file = subprocess.run(
+            [str(SCRIPTS / "dump_telemetry.sh"), "--all", "-o", str(out_file), str(obj)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert p_file.returncode != 0 and "cuobjdump pipeline failed" in p_file.stderr, p_file.stdout + p_file.stderr
+        assert not out_file.exists(), "OUT_FILE must not be written on partial cuobjdump failure"
+
+
+def test_check_patches_fails_when_first_patch_fails_and_second_succeeds() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        repo = t / "repo"
+        p1 = t / "p1"
+        p2 = t / "p2"
+        repo.mkdir()
+        p1.mkdir()
+        p2.mkdir()
+        _init_git_repo(repo)
+        # First patch passes individual apply --check? No, simulate failure in sequential order:
+        # Use a patch_a that fails to apply while patch_b applies cleanly; verify check_sequential_pair fails!
+        bad_a = t / "bad_a.patch"
+        good_b = t / "good_b.patch"
+        bad_a.write_text("--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n line1\n-NO_MATCH\n+X\n line3\n")
+        good_b.write_text("--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_B\n line3\n")
+        cp_text = (SCRIPTS / "check_patches.sh").read_text()
+        start = cp_text.index("check_sequential_pair() {")
+        end = cp_text.index("\nif [ -n \"$WITH_DIR\" ]", start)
+        fn_src = cp_text[start:end]
+        runner = (
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f'TARGET_REPO="{repo}"\n'
+            f"{fn_src}\n"
+            f'check_sequential_pair "{bad_a}" "{good_b}" "bad_a -> good_b"\n'
+        )
+        res = subprocess.run(["bash", "-c", runner], capture_output=True, text=True)
+        assert res.returncode != 0 and "Sequential composition failed" in res.stderr, res.stdout + res.stderr
+
+
 if __name__ == "__main__":
     test_verify_fast_relinks_and_audits_all()
     test_dump_telemetry_rejects_zero_kernels()
+    test_dump_telemetry_propagates_cuobjdump_failure()
     test_check_patches_sequential_conflict_and_relative_dir()
+    test_check_patches_fails_when_first_patch_fails_and_second_succeeds()
     print("OK: all sm61 tool-wins regression tests passed")

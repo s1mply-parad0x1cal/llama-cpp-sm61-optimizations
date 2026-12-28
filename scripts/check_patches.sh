@@ -67,9 +67,9 @@ check_sequential_pair() {
     if ! (
         export GIT_INDEX_FILE="$tmp_idx"
         trap 'rm -f "$tmp_idx"' EXIT
-        git -C "$TARGET_REPO" read-tree HEAD
-        git -C "$TARGET_REPO" apply --cached "$patch_a"
-        git -C "$TARGET_REPO" apply --cached "$patch_b"
+        git -C "$TARGET_REPO" read-tree HEAD \
+            && git -C "$TARGET_REPO" apply --cached "$patch_a" \
+            && git -C "$TARGET_REPO" apply --cached "$patch_b"
     ); then
         rm -f "$tmp_idx"
         echo "ERROR: Sequential composition failed ($label)" >&2
