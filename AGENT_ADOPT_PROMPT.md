@@ -15,7 +15,12 @@ Follow these 5 phases strictly in order:
 2. Locate my active `llama.cpp` deployment and build configuration:
    - Check running processes / routers / systemd units / container mounts / symlinks for `llama-server` or `llama-cli` (for example `llama-swap`, `systemd --user`, `systemctl`, `which llama-server`).
    - Record the active binary path, its `llama-server --version` / git commit, its CMake build cache (`CMakeCache.txt` if present so we preserve `GGML_VULKAN`, `GGML_CPU_REPACK`, `GGML_NATIVE`, `GGML_CUDA_FA_QUANTS`, etc.), the underlying `llama.cpp` source checkout path, and which GPU device indices/backends are active.
-3. Read `README.md`, `docs/TECHNICAL_DOSSIER.md`, `patches/*.patch`, and `scripts/` in this `sm61-optimizations` repository so you know the exact invariants and harness scripts.
+3. Read only the canonical context in this `sm61-optimizations` repository (avoid glob-reading `patches/*.patch`, which doubles tokens via `combined-*.patch`):
+   - `AGENTS.md` (canonical invariants and dual-backend guards)
+   - `README.md` (current `v4` summary and build flags)
+   - `docs/TECHNICAL_DOSSIER.md` (header and current `v4` sections)
+   - Patch subjects only via `head -n 20 patches/00*.patch` (read full diffs only for conflicting patches; never read `patches/combined-*.patch` alongside `00*.patch`)
+   - Tracked scripts only on demand: `scripts/dump_telemetry.sh`, `scripts/bench_ab.sh`, `scripts/parse_results.py`
 
 ## Phase 2: Clean Isolated Worktree & Patch Stack Application
 1. Create a clean, isolated git worktree from my `llama.cpp` repository branched at my live deployed commit (or `HEAD` if uncommitted/untagged — warn me if the checkout has local modifications):

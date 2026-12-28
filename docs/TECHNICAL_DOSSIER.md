@@ -3,7 +3,10 @@
 - **Hardware Target:** NVIDIA GeForce GTX 1070 Founders Edition (`GP104`, Compute Capability `6.1` / `sm_61`, `8,107 MiB` usable / `8,192 MiB` GDDR5 @ `256 GB/s`, `65,536` 32-bit registers/SM, `96 KB` shared memory/SM, `48 KB`/block static shared cap, `4` warp schedulers/SM, native `__dp4a` / `IDP4A` and `lop3.b32` / `LOP3.LUT`, `1:64` FP16 throughput, no Tensor Cores, no `cp.async`)
 - **Toolchain & Evidence Basis:** Linux CUDA Toolkit `12.9` (`nvcc`, Driver `580.196.07` where `nvprof --metrics` errors `4212:27`, so kernel evidence relies on `nsys`, `cuobjdump -res-usage`, `cuobjdump -sass`, `ptxas`, `test-backend-ops`, `llama-perplexity`, `llama-bench`, and `llama-server`)
 - **Codebase Base & Stack:** Upstream `llama.cpp` commit `868803eb` (`2026-12-23`, `+716` commits after initial `ee46715` / `b12927`) -> current **v4** commits `e4880c1`, `01e55bd`, `7f5e678` (`10` files under `ggml/src/ggml-cuda/`, `+1,520 / -9` lines; exported as [`0001..0003`](../patches/) and equivalent [`combined-sm61-868803eb-to-7f5e678.patch`](../patches/combined-sm61-868803eb-to-7f5e678.patch))
-- **Primary Evaluation Models (`Qwen3.5-9B-MTP` hybrid Gated-DeltaNet + 8 gated-attention layers, `D = 256`, `gqa_ratio = 4`):**
+- **Current `v4` Evaluation Models (`868803eb`, `D = 128`, `32Q/8KV`, `gqa_ratio = 4` — see [`../benchmarks/v4_rebase_868803eb.md`](../benchmarks/v4_rebase_868803eb.md)):**
+  - `Qwen3-8B-Q4_K_M.gguf` (`4.68 GiB`)
+  - `Qwen3-8B-Q3_K_M.gguf` (`3.84 GiB`)
+- **Historical `v1–v3` Evaluation Models (`ee46715`, `Qwen3.5-9B-MTP` hybrid Gated-DeltaNet + 8 gated-attention layers, `D = 256`, `gqa_ratio = 4`):**
   - `Qwen3.5-9B-MTP-UD-Q4_K_XL.gguf` (`5.70 GiB` reported by `llama-bench`, `5.8 GiB` on disk) + `mmproj-Qwen3.5-9B-MTP-F16.gguf` (`876 MiB` CPU-offloaded `--no-mmproj-offload`)
   - `Qwen3.5-9B-MTP-UD-Q3_K_XL.gguf` (`4.87 GiB`)
   - `Qwen3.5-9B-MTP-UD-IQ3_XXS.gguf` (`3.99 GiB`, `3.0625 bpw`)
