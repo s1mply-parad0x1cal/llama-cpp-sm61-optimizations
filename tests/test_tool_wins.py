@@ -35,6 +35,7 @@ def test_verify_fast_relinks_and_audits_all() -> None:
         (bdir / "test-backend-ops").write_text("#!/usr/bin/env bash\necho ops \"$@\" >> " + str(log) + "\n")
         (bdir / "test-backend-ops").chmod(0o755)
         _mk_exec(bdir / "ninja", f'#!/usr/bin/env bash\necho ninja "$@" >> "{log}"\n')
+        _mk_exec(bdir / "nvidia-smi", "#!/usr/bin/env bash\necho '0, 35'\n")
         _mk_exec(
             bdir / "cuobjdump",
             '#!/usr/bin/env bash\n'
@@ -201,6 +202,7 @@ def test_verify_fast_cuda_dev_remaps_to_cuda0() -> None:
         obj = t / "mmvq.cu.o"
         obj.write_bytes(b"")
         _mk_exec(bdir / "ninja", "#!/usr/bin/env bash\nexit 0\n")
+        _mk_exec(bdir / "nvidia-smi", "#!/usr/bin/env bash\necho '0, 35'\n")
         _mk_exec(
             bdir / "cuobjdump",
             '#!/usr/bin/env bash\nprintf "Function : _Z4kernv\\n  REG:32 STACK:0\\n"\n',
@@ -256,9 +258,70 @@ def test_check_patches_subdir_detects_fileset_mismatch() -> None:
         assert res.returncode != 0 and "File list mismatch" in res.stderr, res.stdout + res.stderr
 
 
+def test_verify_fast_gpu_idle_and_thermal_guard() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        bdir = t / "bin"
+        bdir.mkdir()
+        log = t / "ops.log"
+        obj = t / "mmvq.cu.o"
+        obj.write_bytes(b"")
+        _mk_exec(bdir / "ninja", "#!/usr/bin/env bash\nexit 0\n")
+        _mk_exec(
+            bdir / "cuobjdump",
+            '#!/usr/bin/env bash\nprintf "Function : _Z4kernv\\n  REG:32 STACK:0\\n"\n',
+        )
+        _mk_exec(bdir / "test-backend-ops", f'#!/usr/bin/env bash\necho ran >> "{log}"\n')
+        base_env = dict(
+            os.environ,
+            PATH=f"{bdir}:{os.environ['PATH']}",
+            CUOBJDUMP=str(bdir / "cuobjdump"),
+            CUDA_DEV="0",
+        )
+
+        # (a) Cool + idle -> PASS into Stage 4
+        _mk_exec(bdir / "nvidia-smi", "#!/usr/bin/env bash\necho '16, 42'\n")
+        r_ok = subprocess.run([str(SCRIPTS / "verify_fast.sh"), td, obj.name, "MUL_MAT", str(obj)], env=base_env, capture_output=True, text=True)
+        assert r_ok.returncode == 0 and log.exists(), r_ok.stdout + r_ok.stderr
+
+        # (b) Hot GPU -> FAIL before Stage 4
+        log.unlink()
+        _mk_exec(bdir / "nvidia-smi", "#!/usr/bin/env bash\necho '0, 90'\n")
+        r_hot = subprocess.run([str(SCRIPTS / "verify_fast.sh"), td, obj.name, "MUL_MAT", str(obj)], env=base_env, capture_output=True, text=True)
+        assert r_hot.returncode != 0 and "90C" in r_hot.stderr and not log.exists(), r_hot.stdout + r_hot.stderr
+
+        # (c) Occupied GPU -> FAIL before Stage 4
+        _mk_exec(bdir / "nvidia-smi", "#!/usr/bin/env bash\necho '4096, 40'\n")
+        r_busy = subprocess.run([str(SCRIPTS / "verify_fast.sh"), td, obj.name, "MUL_MAT", str(obj)], env=base_env, capture_output=True, text=True)
+        assert r_busy.returncode != 0 and "4096 MiB" in r_busy.stderr and not log.exists(), r_busy.stdout + r_busy.stderr
+
+        # (d) Failing nvidia-smi -> FAIL closed before Stage 4
+        _mk_exec(bdir / "nvidia-smi", "#!/usr/bin/env bash\nexit 1\n")
+        r_fail = subprocess.run([str(SCRIPTS / "verify_fast.sh"), td, obj.name, "MUL_MAT", str(obj)], env=base_env, capture_output=True, text=True)
+        assert r_fail.returncode != 0 and "Failed to query" in r_fail.stderr and not log.exists(), r_fail.stdout + r_fail.stderr
+
+        # (e) Missing nvidia-smi -> FAIL closed before Stage 4
+        minimal = t / "nonv"
+        minimal.mkdir()
+        for tool in ("bash", "realpath", "dirname", "mkdir", "awk", "grep", "cat", "tr", "mktemp", "mv", "rm", "wc"):
+            p = subprocess.run(["which", tool], capture_output=True, text=True).stdout.strip()
+            if p:
+                (minimal / tool).symlink_to(p)
+        for name in ("ninja", "cuobjdump", "test-backend-ops"):
+            (minimal / name).symlink_to(bdir / name)
+        r_miss = subprocess.run(
+            [str(SCRIPTS / "verify_fast.sh"), td, obj.name, "MUL_MAT", str(obj)],
+            env=dict(base_env, PATH=str(minimal)),
+            capture_output=True,
+            text=True,
+        )
+        assert r_miss.returncode != 0 and "nvidia-smi not found" in r_miss.stderr and not log.exists(), r_miss.stdout + r_miss.stderr
+
+
 if __name__ == "__main__":
     test_verify_fast_relinks_and_audits_all()
     test_verify_fast_cuda_dev_remaps_to_cuda0()
+    test_verify_fast_gpu_idle_and_thermal_guard()
     test_dump_telemetry_rejects_zero_kernels()
     test_dump_telemetry_propagates_cuobjdump_failure()
     test_check_patches_sequential_conflict_and_relative_dir()

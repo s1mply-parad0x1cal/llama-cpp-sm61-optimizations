@@ -16,7 +16,10 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CUDA_DEV="${CUDA_DEV:-0}"
 # Masking CUDA_VISIBLE_DEVICES to a single ordinal remaps that GPU to logical CUDA0.
 DEVICE_NAME="${DEVICE_NAME:-CUDA0}"
+MAX_IDLE_MIB="${MAX_IDLE_MIB:-64}"
+MAX_TEMP_C="${MAX_TEMP_C:-85}"
 RELINK_TARGETS="${RELINK_TARGETS:-ggml-cuda test-backend-ops}"
+export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
 AUDIT_OUT_DIR="${AUDIT_OUT_DIR:-$BUILD_DIR/verify_fast}"
 DRY_RUN="${DRY_RUN:-0}"
 SKIP_OPS="${SKIP_OPS:-0}"
@@ -73,5 +76,29 @@ if [ -n "${LLAMA_SWAP_URL:-}" ]; then
         exit 1
     fi
 fi
+
+if ! command -v nvidia-smi >/dev/null 2>&1; then
+    echo "ERROR: nvidia-smi not found (fail-closed GPU idle check before test-backend-ops)." >&2
+    exit 1
+fi
+if ! stats=$(nvidia-smi --id="$CUDA_DEV" --query-gpu=memory.used,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | tr -d ' ') || [ -z "$stats" ]; then
+    echo "ERROR: Failed to query GPU ${CUDA_DEV} via nvidia-smi (fail-closed idle check)." >&2
+    exit 1
+fi
+mem="${stats%,*}"
+temp="${stats#*,}"
+if ! [[ "$mem" =~ ^[0-9]+$ ]] || ! [[ "$temp" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: Unexpected nvidia-smi output for GPU ${CUDA_DEV}: '$stats'" >&2
+    exit 1
+fi
+if [ "$mem" -ge "$MAX_IDLE_MIB" ]; then
+    echo "ERROR: GPU ${CUDA_DEV} has ${mem} MiB used (>= ${MAX_IDLE_MIB} MiB limit) before test-backend-ops!" >&2
+    exit 1
+fi
+if [ "$temp" -ge "$MAX_TEMP_C" ]; then
+    echo "ERROR: GPU ${CUDA_DEV} temperature ${temp}C >= ${MAX_TEMP_C}C stop threshold!" >&2
+    exit 1
+fi
+echo "GPU ${CUDA_DEV} idle verified: ${mem} MiB used, ${temp} C"
 
 CUDA_VISIBLE_DEVICES="$CUDA_DEV" "$BUILD_DIR/bin/test-backend-ops" test -b "$DEVICE_NAME" -o "$OPS"
