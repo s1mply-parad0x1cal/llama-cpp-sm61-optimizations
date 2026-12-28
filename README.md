@@ -126,12 +126,17 @@ git -C /path/to/worktree am -3 /path/to/llama-cpp-sm61-optimizations/patches/000
 # git -C /path/to/worktree apply /path/to/llama-cpp-sm61-optimizations/patches/combined-sm61-868803eb-to-7f5e678.patch
 
 # 2. Build Release for sm_61 with MMQ enabled (add -DGGML_VULKAN=ON etc. if co-serving)
-# Exclude f8_e4m3 from GGML_CUDA_FA_QUANTS on Pascal sm_61 (unsupported; wastes compile time)
+# Optional ccache; exclude unsupported f8_e4m3 from GGML_CUDA_FA_QUANTS on Pascal sm_61
+CACHE_ARGS=()
+if command -v ccache >/dev/null 2>&1; then
+  CACHE_ARGS+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache)
+fi
 cmake -S /path/to/worktree -B /path/to/worktree/build-sm61 -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FORCE_MMQ=ON \
   -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q4_1-q4_1;q8_0-q8_0;f16-f16;bf16-bf16" \
-  -DGGML_NATIVE=ON -DGGML_CPU_REPACK=ON
+  -DGGML_NATIVE=ON -DGGML_CPU_REPACK=ON \
+  "${CACHE_ARGS[@]}"
 cmake --build /path/to/worktree/build-sm61 --target llama-bench llama-server llama-perplexity llama-batched-bench test-backend-ops
 
 # 3. Verify zero register spills (STACK:0 / LOCAL:0) & kernel unit correctness
@@ -144,7 +149,7 @@ CUDA_VISIBLE_DEVICES=0 /path/to/worktree/build-sm61/bin/test-backend-ops test -b
 ./scripts/parse_results.py baseline sm61
 ```
 
-Optional environment overrides for `scripts/bench_ab.sh`: `CUDA_DEV=0`, `DEVICE_NAME=CUDA0`, `THREADS=8`, `PORT=18199`, `MODEL_DIR=~/ai_models`, `RUN_MTP=auto|0|1`, `LLAMA_SWAP_URL=http://127.0.0.1:<port>`, `ALLOW_SWAP_UNLOAD=0|1`, `OUT_DIR=...`. Note: `scripts/bench_ab.sh` defaults to historical `Qwen3.5-9B-MTP` slugs (`ud_q4_k_xl ud_q3_k_xl ud_iq3_xxs`); pass an explicit `.gguf` path for `Qwen3-8B` or use `llama-batched-bench` for `v4` multi-stream (`B=1..8`) verification (see [`benchmarks/v4_rebase_868803eb.md`](./benchmarks/v4_rebase_868803eb.md)).
+Optional environment overrides for `scripts/bench_ab.sh`: `CUDA_DEV=0`, `DEVICE_NAME=CUDA0`, `THREADS=8`, `REPS=5` (`3` default in `quick`), `PORT=18199`, `MODEL_DIR=~/ai_models`, `RUN_MTP=auto|0|1`, `LLAMA_SWAP_URL=http://127.0.0.1:<port>`, `ALLOW_SWAP_UNLOAD=0|1`, `OUT_DIR=...`. Note: `scripts/bench_ab.sh` defaults to historical `Qwen3.5-9B-MTP` slugs (`ud_q4_k_xl ud_q3_k_xl ud_iq3_xxs`); pass an explicit `.gguf` path for `Qwen3-8B` or use `llama-batched-bench` for `v4` multi-stream (`B=1..8`) verification (see [`benchmarks/v4_rebase_868803eb.md`](./benchmarks/v4_rebase_868803eb.md)).
 
 `scripts/bench_ab.sh` is **read-only and fail-closed by default**: when `LLAMA_SWAP_URL` is set, it runs a read-only `GET /running` check and aborts if the router is unreachable or any model is active (`ALLOW_SWAP_UNLOAD=0`). Only set `ALLOW_SWAP_UNLOAD=1` if you explicitly want the harness to evict loaded router models before benchmarking.
 
