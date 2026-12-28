@@ -227,6 +227,35 @@ def test_verify_fast_cuda_dev_remaps_to_cuda0() -> None:
         assert line == "CVD=1 test -b CUDA0 -o MUL_MAT", line
 
 
+def test_check_patches_subdir_detects_fileset_mismatch() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        repo = t / "repo"
+        pdir = t / "patches"
+        sub = t / "scripts"
+        repo.mkdir()
+        pdir.mkdir()
+        sub.mkdir()
+        _init_git_repo(repo)
+        (repo / "g.txt").write_text("g1\ng2\ng3\n")
+        subprocess.run(["git", "-C", str(repo), "add", "g.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add g"], check=True)
+        (pdir / "0001-f.patch").write_text(
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_F\n line3\n"
+        )
+        (pdir / "combined-g.patch").write_text(
+            "--- a/g.txt\n+++ b/g.txt\n@@ -1,3 +1,3 @@\n g1\n-g2\n+g2_G\n g3\n"
+        )
+        res = subprocess.run(
+            [str(SCRIPTS / "check_patches.sh"), str(repo)],
+            cwd=str(sub),
+            env=dict(os.environ, PATCH_DIR=str(pdir)),
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode != 0 and "File list mismatch" in res.stderr, res.stdout + res.stderr
+
+
 if __name__ == "__main__":
     test_verify_fast_relinks_and_audits_all()
     test_verify_fast_cuda_dev_remaps_to_cuda0()
@@ -234,4 +263,5 @@ if __name__ == "__main__":
     test_dump_telemetry_propagates_cuobjdump_failure()
     test_check_patches_sequential_conflict_and_relative_dir()
     test_check_patches_fails_when_first_patch_fails_and_second_succeeds()
+    test_check_patches_subdir_detects_fileset_mismatch()
     print("OK: all sm61 tool-wins regression tests passed")
